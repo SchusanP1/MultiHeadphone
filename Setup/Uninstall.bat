@@ -9,6 +9,9 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+$SetupDir        = if ($env:_MH_SELF) { Split-Path -Parent $env:_MH_SELF } else { (Get-Location).Path }
+$RootDir         = Split-Path -Parent $SetupDir
+$BundledVbZip    = Join-Path $RootDir 'Drivers\VBCABLE_Driver_Pack46.zip'
 $InstallDir      = Join-Path $env:LOCALAPPDATA 'Programs\MultiHeadphone'
 $AppExe          = Join-Path $InstallDir 'MultiHeadphone.exe'
 $OldInstallDir   = Join-Path $env:LOCALAPPDATA 'Programs\DoubleHeadphones'
@@ -175,6 +178,12 @@ $btnUninstall.Add_Click({
         if ($chkUnVb.Checked) {
             Set-Step 80 'Launching VB-Audio Virtual Cable uninstaller...'
             $vbExe = Find-VbSetupExe
+            if (-not $vbExe -and (Test-Path $BundledVbZip)) {
+                $dir = Join-Path $DriverWorkDir 'vbcable'
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+                Expand-Archive -Path $BundledVbZip -DestinationPath $dir -Force
+                $vbExe = Join-Path $dir 'VBCABLE_Setup_x64.exe'
+            }
             if ($vbExe) {
                 $vbRemovedPrompt = $true
                 Start-Process -FilePath $vbExe -WorkingDirectory (Split-Path $vbExe -Parent) -Verb RunAs -Wait

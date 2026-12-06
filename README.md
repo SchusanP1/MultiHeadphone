@@ -16,7 +16,9 @@
 
 ---
 
-## 1. How to Install
+## 1. How to Install (100% Offline Pack — No Internet Needed)
+
+Everything needed is already bundled in this repository (including `MultiHeadphone.exe` and the unmodified official `Drivers/VBCABLE_Driver_Pack46.zip` virtual speaker driver), so once you download or clone this repo, **you do not need an internet connection to install or run**.
 
 1. Open the **`Setup`** folder and double-click **`Install.bat`**.
 2. Choose your options:
@@ -96,3 +98,12 @@ Requires Windows 10/11 (uses the built-in .NET Framework 4 C# compiler — no Vi
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\Build.ps1
 ```
+
+---
+
+## Credits & Third-Party Driver Notice
+
+- **VB-Audio Virtual Cable (`Drivers/VBCABLE_Driver_Pack46.zip`)** is included unmodified as-is for optional offline installation of the virtual taskbar speaker.
+  - Origin of VB-CABLE: https://www.vb-cable.com
+  - VB-CABLE is donationware — all participations are welcome.
+

@@ -13,6 +13,7 @@ Add-Type -AssemblyName System.Drawing
 $SetupDir        = if ($env:_MH_SELF) { Split-Path -Parent $env:_MH_SELF } else { (Get-Location).Path }
 $RootDir         = Split-Path -Parent $SetupDir
 $SourceExe       = Join-Path $RootDir 'MultiHeadphone.exe'
+$BundledVbZip    = Join-Path $RootDir 'Drivers\VBCABLE_Driver_Pack46.zip'
 $UninstallBat    = Join-Path $SetupDir 'Uninstall.bat'
 $InstallDir      = Join-Path $env:LOCALAPPDATA 'Programs\MultiHeadphone'
 $AppExe          = Join-Path $InstallDir 'MultiHeadphone.exe'
@@ -206,14 +207,19 @@ $btnInstall.Add_Click({
 
         if ($chkVirtual.Checked) {
             if (-not (Is-VbCableInstalled)) {
-                Set-Step 82 'Downloading VB-Audio Virtual Cable...'
                 New-Item -ItemType Directory -Force -Path $DriverWorkDir | Out-Null
                 $vbExe = Find-VbSetupExe
                 if (-not $vbExe) {
-                    $zip = Join-Path $DriverWorkDir 'VBCABLE_Driver_Pack46.zip'
-                    Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip' -OutFile $zip -UserAgent 'Wget' -UseBasicParsing
                     $dir = Join-Path $DriverWorkDir 'vbcable'
-                    Expand-Archive -Path $zip -DestinationPath $dir -Force
+                    if (Test-Path $BundledVbZip) {
+                        Set-Step 82 'Extracting bundled VB-Audio Virtual Cable (offline)...'
+                        Expand-Archive -Path $BundledVbZip -DestinationPath $dir -Force
+                    } else {
+                        Set-Step 82 'Downloading VB-Audio Virtual Cable...'
+                        $zip = Join-Path $DriverWorkDir 'VBCABLE_Driver_Pack46.zip'
+                        Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip' -OutFile $zip -UserAgent 'Wget' -UseBasicParsing
+                        Expand-Archive -Path $zip -DestinationPath $dir -Force
+                    }
                     $vbExe = Join-Path $dir 'VBCABLE_Setup_x64.exe'
                 }
                 Set-Step 88 'Click "Install Driver" in the VB-Audio window...'
