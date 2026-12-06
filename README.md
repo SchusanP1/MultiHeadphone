@@ -1,6 +1,18 @@
-# MultiHeadphone
+# MultiHeadphone — Sync Audio, Mix Audio & Link Multiple Speakers on Windows (Low Latency / No Delay)
 
-Play your Windows audio on **2 to 4 speakers or headphones at the same time** (wired, Bluetooth, USB, or virtual speakers like spacedesk).
+**MultiHeadphone** is a free, lightweight, open-source Windows 10/11 desktop app that lets you **link audio**, **mix audio**, and **sync audio** across **2 to 4 headphones or speakers at the same time** — wired, AUX, USB, Bluetooth, or virtual speakers — with **no delay / ultra-low latency**, **per-device Left / Right / Mono / Stereo routing**, and **1-click automatic acoustic audio sync**.
+
+---
+
+## Key Features
+
+- **Link Audio to 2–4 Devices at Once** — Play Windows audio simultaneously on laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or virtual speakers.
+- **1-Click Sync Audio (Automatic Latency Sync)** — Uses your PC's microphone and acoustic chirp cross-correlation to measure and eliminate delay between speakers automatically.
+- **No Delay / Low-Latency WASAPI Engine** — Built on native Windows WASAPI (`Pro Audio` MMCSS + 1 ms timer) for crisp, zero-crackle playback and manual millisecond fine-tuning.
+- **Split Left / Right / Mono / Stereo per Speaker** — Turn two devices into a full 4-speaker stereo system (2 speakers for Left, 2 speakers for Right), or run Mono / Stereo independently on each output.
+- **Per-App or Full System Audio Source** — Share **System Audio (All Apps)** or route a single app (Chrome, Spotify, VLC, Discord, etc.) using Windows Process Loopback.
+- **Taskbar Speaker Integration** — Optional `MultiHeadphone` speaker entry in your Windows taskbar sound menu (`Win + Ctrl + V`) that auto-starts streaming when selected.
+- **Classic Native Windows UI** — Automatically follows your Windows Light or Dark system theme and runs quietly in the system tray when closed.
 
 ---
 
@@ -12,7 +24,7 @@ Play your Windows audio on **2 to 4 speakers or headphones at the same time** (w
    - **Start MultiHeadphone in background when Windows starts** – opens quietly in the system tray when you turn on your PC.
    - **Add "MultiHeadphone" to Windows taskbar speaker list (VB-Cable)** – adds a **MultiHeadphone** speaker option to your Windows sound menu (`Win + Ctrl + V`) so you can start streaming right from the taskbar.
 3. Click **Install** (or **Update** if you already installed an older version).
-4. After installing, you can open the app anytime by typing **MultiHeadphone** in the Windows Start Menu.
+4. After installing, open the app anytime by typing **MultiHeadphone** in the Windows Start Menu.
 
 > **Tip:** To pin it to the taskbar, search **MultiHeadphone** in the Start Menu, right-click it, and choose **Pin to taskbar**.
 
@@ -27,7 +39,7 @@ Play your Windows audio on **2 to 4 speakers or headphones at the same time** (w
    - Pick your speakers or headphones in the dropdowns (Device A, Device B).
    - Click **+ Add device** to add up to 4 devices. Newly plugged-in AUX, USB, or Bluetooth headphones appear automatically.
 3. **Start Streaming**:
-   - Click **Share Audio** inside the app — **or** simply open the Windows speaker menu (`Win + Ctrl + V`) and select **MultiHeadphone**.
+   - Click **Share Audio** inside the app — **or** open the Windows speaker menu (`Win + Ctrl + V`) and select **MultiHeadphone**.
    - To stop, click **Stop Sharing** — or switch your Windows speaker back to your normal laptop speakers.
 
 ---
@@ -41,18 +53,18 @@ Right beside each device name (A, B, C, D) is a 4-button bar:
 - **L** – takes the **Left** audio channel and plays it through **both** speakers of that device.
 - **R** – takes the **Right** audio channel and plays it through **both** speakers of that device.
 
-*Example:* Set your laptop speakers to **L** and your phone/Bluetooth speaker to **R** to get full 4-speaker stereo (2 speakers for Left, 2 speakers for Right).
+*Example:* Set your laptop speakers to **L** and your second speaker/headphone to **R** to get full 4-speaker stereo (2 speakers for Left, 2 speakers for Right).
 
 ---
 
 ## 4. How to Sync Speakers (Fix Delay)
 
-Bluetooth and wireless speakers usually have a slight delay compared to wired speakers. You have two easy ways to line them up:
+Wireless or virtual speakers can have a slight delay compared to wired speakers. You have two easy ways to sync them:
 
 ### Automatic Sync (1 click)
 1. Turn up your speakers so your PC's microphone can hear them.
 2. Click **Sync Audio**.
-3. MultiHeadphone will briefly pause music, switch speakers to Stereo, play a few quick chirps on each speaker, calculate the exact delay, restore all your settings (including Left/Right/Mono), and resume sharing automatically.
+3. MultiHeadphone briefly pauses music, switches speakers to Stereo, plays a few quick chirps on each speaker, calculates the exact delay, restores all your settings (including Left/Right/Mono), and resumes sharing automatically.
 
 ### Manual Fine-Tuning
 1. Click **Test** to play a simultaneous beep and steady tone on all speakers.
@@ -72,5 +84,15 @@ Bluetooth and wireless speakers usually have a slight delay compared to wired sp
 ## 6. How to Uninstall
 
 1. Open the **`Setup`** folder and double-click **`Uninstall.bat`**.
-2. Tick what you want to remove (MultiHeadphone, original Double Headphones, and/or the VB-Audio Virtual Cable driver).
+2. Tick what you want to remove (MultiHeadphone and/or the VB-Audio Virtual Cable driver).
 3. Click **Uninstall**.
+
+---
+
+## Build from Source
+
+Requires Windows 10/11 (uses the built-in .NET Framework 4 C# compiler — no Visual Studio or SDK download needed):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Build.ps1
+```
