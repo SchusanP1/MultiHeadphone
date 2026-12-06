@@ -297,6 +297,8 @@ namespace MultiHeadphone
             if (e.Button == MouseButtons.Left)
             {
                 dragging = true;
+                Capture = true;
+                Focus();
                 UpdateFromX(e.X);
             }
             base.OnMouseDown(e);
@@ -306,7 +308,22 @@ namespace MultiHeadphone
             if (dragging) UpdateFromX(e.X);
             base.OnMouseMove(e);
         }
-        protected override void OnMouseUp(MouseEventArgs e) { dragging = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (dragging)
+            {
+                dragging = false;
+                Capture = false;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            int step = Math.Max(1, (max - min) / 50);
+            Value = val + (e.Delta > 0 ? step : -step);
+            base.OnMouseWheel(e);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {

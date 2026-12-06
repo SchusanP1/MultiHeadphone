@@ -815,9 +815,10 @@ namespace MultiHeadphone
                 client.GetDevicePeriod(out defaultPeriod, out minPeriod);
                 if (defaultPeriod <= 0) defaultPeriod = 100000; // 10ms
 
-                // Bare-minimum shared-mode latency: 1x defaultPeriod (~10ms) in EventCallback mode!
+                // Standard 20ms (2x defaultPeriod) shared-mode EventCallback buffer: required by Bluetooth / AirPods / USB drivers
+                long eventBuf = Math.Max(200000, defaultPeriod * 2);
                 bool useEvent = false;
-                hr = client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.EventCallback, defaultPeriod, 0, fmt, IntPtr.Zero);
+                hr = client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.EventCallback, eventBuf, 0, fmt, IntPtr.Zero);
                 if (hr == 0)
                 {
                     audioEvent = new AutoResetEvent(false);
@@ -834,7 +835,7 @@ namespace MultiHeadphone
                     hr = dev.Activate(ref iidClient, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj);
                     if (hr != 0 || obj == null) return;
                     client = (IAudioClient)obj;
-                    long pollBuf = Math.Max(200000, defaultPeriod * 2);
+                    long pollBuf = Math.Max(300000, defaultPeriod * 3);
                     hr = client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.None, pollBuf, 0, fmt, IntPtr.Zero);
                     if (hr != 0) { ReportError("Output init failed for " + slot.DeviceName + " (0x" + hr.ToString("X8") + ")."); return; }
                 }
@@ -846,6 +847,14 @@ namespace MultiHeadphone
                 hr = client.GetService(ref iidRen, out obj);
                 if (hr != 0 || obj == null) return;
                 render = (IAudioRenderClient)obj;
+
+                // Prime ~10ms of silence before Start() so Bluetooth/AirPods EventCallback triggers immediately
+                uint primeFrames = Math.Min(bufferFrameCount, (uint)Math.Max(128, outRate / 100));
+                IntPtr initPtr;
+                if (primeFrames > 0 && render.GetBuffer(primeFrames, out initPtr) == 0)
+                {
+                    render.ReleaseBuffer(primeFrames, AudioClientBufferFlags.Silent);
+                }
 
                 hr = client.Start();
                 if (hr != 0) return;

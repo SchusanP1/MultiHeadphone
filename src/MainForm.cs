@@ -196,7 +196,8 @@ namespace MultiHeadphone
                 string curSig = sig.ToString();
                 if (curSig != lastDeviceListSignature)
                 {
-                    // Don't rebuild while a ComboBox dropdown is actively open
+                    // Don't rebuild while user is holding a mouse button (dragging a slider) or a dropdown is open
+                    if (Control.MouseButtons != MouseButtons.None) return;
                     foreach (Control c in dropdownsPanel.Controls)
                     {
                         ComboBox cb = c as ComboBox;
@@ -709,8 +710,12 @@ namespace MultiHeadphone
 
             // 1. Output device dropdowns (each dropdown only shows its own device + unused devices)
             dropdownsPanel.SuspendLayout();
-            foreach (Control c in dropdownsPanel.Controls) c.Dispose();
-            dropdownsPanel.Controls.Clear();
+            while (dropdownsPanel.Controls.Count > 0)
+            {
+                Control c = dropdownsPanel.Controls[0];
+                dropdownsPanel.Controls.RemoveAt(0);
+                c.Dispose();
+            }
 
             int dy = 0;
             for (int i = 0; i < slots.Count; i++)
@@ -798,8 +803,12 @@ namespace MultiHeadphone
         void RebuildCardsOnly()
         {
             cardsPanel.SuspendLayout();
-            foreach (Control c in cardsPanel.Controls) c.Dispose();
-            cardsPanel.Controls.Clear();
+            while (cardsPanel.Controls.Count > 0)
+            {
+                Control c = cardsPanel.Controls[0];
+                cardsPanel.Controls.RemoveAt(0);
+                c.Dispose();
+            }
 
             int cy = 0;
             for (int i = 0; i < slots.Count; i++)
