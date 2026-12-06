@@ -2,6 +2,16 @@
 
 **MultiHeadphone** is a free, lightweight, open-source Windows 10/11 desktop app that lets you **link audio**, **mix audio**, and **sync audio** across **2 to 4 headphones or speakers at the same time** — wired, AUX, USB, Bluetooth, or virtual speakers — with **no delay / ultra-low latency**, **per-device Left / Right / Mono / Stereo routing**, and **1-click automatic acoustic audio sync**.
 
+## Download (100% Offline — No Internet Needed After Download)
+
+| Download | Best For |
+|---|---|
+| **[MultiHeadphone-Setup.exe](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone-Setup.exe)** | **1-click automatic installer** — double-click to install MultiHeadphone + Start Menu + optional taskbar speaker (all bundled offline inside one `.exe`). |
+| **[MultiHeadphone-v1.0.0-Complete.zip](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone-v1.0.0-Complete.zip)** | **Complete offline pack** — includes `MultiHeadphone-Setup.exe`, portable `MultiHeadphone.exe`, `Setup/`, `Drivers/`, and the full C# `src/` source code. |
+| **[MultiHeadphone.exe](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone.exe)** | **Portable app** — run directly with zero installation. |
+
+> Or browse all downloads on the **[Releases page](https://github.com/SchusanP1/MultiHeadphone/releases/latest)**.
+
 ---
 
 ## Key Features
