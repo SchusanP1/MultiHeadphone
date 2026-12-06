@@ -1,0 +1,6 @@
+*.tmp
+*.log
+*.user
+*.suo
+Thumbs.db
+.DS_Store

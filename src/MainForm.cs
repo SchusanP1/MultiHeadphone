@@ -1,0 +1,1250 @@
+// MultiHeadphone - Main window, system tray background mode, and settings persistence.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Windows.Forms;
+
+namespace MultiHeadphone
+{
+    internal sealed class SourceItem
+    {
+        public string Id;      // null = System Audio (All Apps) or App PID
+        public uint ProcessId; // >0 = specific app via Windows 11 Process Loopback
+        public string Name;
+        public EDataFlow Flow;
+        public override string ToString() { return Name; }
+    }
+
+    internal sealed class MainForm : Form
+    {
+        const int Pad = 18;
+        const int InnerW = 436;
+        const int MaxSlots = 4;
+
+        readonly AudioEngine engine = new AudioEngine();
+        readonly List<AudioDeviceInfo> renderDevices = new List<AudioDeviceInfo>();
+        readonly List<AudioDeviceInfo> captureDevices = new List<AudioDeviceInfo>();
+        readonly List<OutputSlotConfig> slots = new List<OutputSlotConfig>();
+
+        // Top controls
+        Label btNoticeLbl;
+        Label srcHdrLbl;
+        Label outHdrLbl;
+        ComboBox sourceCombo;
+        CheckBox showAllChk;
+        ActionButton refreshBtn;
+
+        Panel dropdownsPanel;
+        ActionButton addDeviceBtn;
+        CheckBox linkVolumesChk;
+
+        ActionButton testBtn;
+        ActionButton syncBtn;
+        ActionButton shareBtn;
+
+        Panel cardsPanel;
+        Label statusDot;
+        Label statusText;
+        Label versionLbl;
+        ActionButton quitBtn;
+        bool isAutoSyncing;
+
+        // Tray icon & taskbar virtual-device watcher
+        NotifyIcon tray;
+        ToolStripMenuItem trayShareItem;
+        ToolStripMenuItem trayTestItem;
+        System.Windows.Forms.Timer taskbarTimer;
+        System.Windows.Forms.Timer saveTimer;
+        string virtualSpeakerId;
+        string previousDefaultId;
+        bool switchedToVirtual;
+        string lastObservedDefaultId;
+        string lastDeviceListSignature = "";
+        int pollTickCount;
+        bool reallyExit;
+        bool shownTrayTip;
+        bool resumeShareAfterTest;
+        bool suppressEvents;
+
+        static string SettingsPath
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"MultiHeadphone\settings.ini");
+            }
+        }
+
+        public MainForm()
+        {
+            Text = "MultiHeadphone";
+            BackColor = Theme.Bg;
+            ForeColor = Theme.Text;
+            Font = Theme.Font(9.5f, FontStyle.Regular);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(InnerW + Pad * 2, 690);
+            DoubleBuffered = true;
+
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemThemeChanged;
+
+            // Start with 2 output slots (A and B)
+            slots.Add(new OutputSlotConfig());
+            slots.Add(new OutputSlotConfig());
+
+            BuildUI();
+            BuildTray();
+
+            engine.StatusError += delegate(string err)
+            {
+                if (IsDisposed) return;
+                try { BeginInvoke(new Action(delegate { SetStatus(Theme.Warn, err); })); } catch { }
+            };
+
+            // Safety: ensure no app sessions were left muted from an interrupted sync
+            try { AudioDevices.UnmuteAllAppSessions(); } catch { }
+
+            LoadDevicesAndSettings();
+            RebuildOutputControls();
+            UpdateButtons();
+            StartTaskbarWatcher();
+            saveTimer = new System.Windows.Forms.Timer();
+            saveTimer.Interval = 400;
+            saveTimer.Tick += delegate { saveTimer.Stop(); WriteSettingsToDisk(); };
+        }
+
+        void SaveSettings()
+        {
+            if (saveTimer != null)
+            {
+                saveTimer.Stop();
+                saveTimer.Start();
+            }
+            else
+            {
+                WriteSettingsToDisk();
+            }
+        }
+
+        void StartTaskbarWatcher()
+        {
+            try { lastObservedDefaultId = AudioDevices.GetDefaultDeviceId(EDataFlow.Render); } catch { }
+            taskbarTimer = new System.Windows.Forms.Timer();
+            taskbarTimer.Interval = 600;
+            taskbarTimer.Tick += delegate { PollTaskbarSelection(); };
+            taskbarTimer.Start();
+
+            // If Windows is ALREADY set to the MultiHeadphone virtual speaker on launch, start sharing right away!
+            if (!string.IsNullOrEmpty(virtualSpeakerId) &&
+                string.Equals(lastObservedDefaultId, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+            {
+                RestartSharing();
+            }
+        }
+
+        void PollTaskbarSelection()
+        {
+            if (engine.IsTesting || isAutoSyncing) return;
+
+            // Every ~1.2s (2 ticks), auto-detect newly connected/disconnected Bluetooth, AUX, or USB audio devices
+            pollTickCount++;
+            if (pollTickCount % 2 == 0)
+            {
+                CheckForDeviceListChanges();
+            }
+
+            if (string.IsNullOrEmpty(virtualSpeakerId)) return;
+            string curDef = null;
+            try { curDef = AudioDevices.GetDefaultDeviceId(EDataFlow.Render); } catch { return; }
+            if (string.Equals(curDef, lastObservedDefaultId, StringComparison.OrdinalIgnoreCase)) return;
+
+            bool wasVirtual = string.Equals(lastObservedDefaultId, virtualSpeakerId, StringComparison.OrdinalIgnoreCase);
+            bool isVirtual = string.Equals(curDef, virtualSpeakerId, StringComparison.OrdinalIgnoreCase);
+            if (!isVirtual && !string.IsNullOrEmpty(curDef)) previousDefaultId = curDef;
+            lastObservedDefaultId = curDef;
+
+            if (isVirtual && !engine.IsSharing)
+            {
+                // User picked "MultiHeadphone" from the Windows taskbar speaker list -> auto-start streaming!
+                switchedToVirtual = false;
+                RestartSharing();
+            }
+            else if (wasVirtual && !isVirtual && engine.IsSharing)
+            {
+                // User switched taskbar speaker back to a real speaker -> auto-stop streaming!
+                switchedToVirtual = false;
+                engine.Stop();
+                SetStatus(Theme.Muted, "Ready");
+                UpdateButtons();
+            }
+        }
+
+        void CheckForDeviceListChanges()
+        {
+            try
+            {
+                List<AudioDeviceInfo> allRender = AudioDevices.ListDevices(EDataFlow.Render);
+                StringBuilder sig = new StringBuilder();
+                foreach (AudioDeviceInfo d in allRender)
+                    sig.Append(d.Id).Append('|').Append(d.Name).Append(';');
+                string curSig = sig.ToString();
+                if (curSig != lastDeviceListSignature)
+                {
+                    // Don't rebuild while a ComboBox dropdown is actively open
+                    foreach (Control c in dropdownsPanel.Controls)
+                    {
+                        ComboBox cb = c as ComboBox;
+                        if (cb != null && cb.DroppedDown) return;
+                    }
+                    if (sourceCombo.DroppedDown) return;
+                    RefreshDeviceLists();
+                }
+            }
+            catch { }
+        }
+
+        void RestoreRealSpeakerIfNeeded()
+        {
+            if (string.IsNullOrEmpty(virtualSpeakerId)) return;
+            try
+            {
+                string curDef = AudioDevices.GetDefaultDeviceId(EDataFlow.Render);
+                if (!string.Equals(curDef, virtualSpeakerId, StringComparison.OrdinalIgnoreCase)) return;
+                string target = previousDefaultId;
+                if (string.IsNullOrEmpty(target) || string.Equals(target, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (renderDevices.Count > 0) target = renderDevices[0].Id;
+                }
+                if (!string.IsNullOrEmpty(target))
+                {
+                    AudioDevices.SetDefaultRenderDevice(target);
+                    lastObservedDefaultId = target;
+                }
+            }
+            catch { }
+            switchedToVirtual = false;
+        }
+
+        void BuildUI()
+        {
+            // Bluetooth notice banner at the very top (only visible when a Bluetooth device is selected)
+            btNoticeLbl = new Label();
+            btNoticeLbl.Text = "Bluetooth may not sync properly";
+            btNoticeLbl.TextAlign = ContentAlignment.MiddleCenter;
+            btNoticeLbl.AutoSize = false;
+            btNoticeLbl.ForeColor = Theme.Warn;
+            btNoticeLbl.BackColor = Theme.WarnBg;
+            btNoticeLbl.BorderStyle = BorderStyle.FixedSingle;
+            btNoticeLbl.Font = Theme.Font(8.75f, FontStyle.Bold);
+            btNoticeLbl.Bounds = new Rectangle(Pad, 10, InnerW, 24);
+            btNoticeLbl.Visible = false;
+
+            // AUDIO SOURCE header
+            srcHdrLbl = MakeSectionLabel("AUDIO SOURCE", Pad, 14);
+            showAllChk = new CheckBox();
+            showAllChk.Text = "Show all";
+            showAllChk.AutoSize = true;
+            showAllChk.ForeColor = Theme.Text;
+            showAllChk.BackColor = Theme.Bg;
+            showAllChk.Location = new Point(Pad + InnerW - 76, 12);
+            showAllChk.CheckedChanged += delegate { PopulateSources(); };
+
+            sourceCombo = MakeDarkCombo(Pad, 38, InnerW - 44);
+            sourceCombo.SelectedIndexChanged += delegate
+            {
+                if (!suppressEvents)
+                {
+                    SaveSettings();
+                    if (engine.IsSharing) RestartSharing();
+                }
+            };
+
+            refreshBtn = new ActionButton();
+            refreshBtn.Text = "\u21BB";
+            refreshBtn.FillColor = Theme.InputBg;
+            refreshBtn.HoverColor = Theme.InputHover;
+            refreshBtn.TextColor = Theme.Text;
+            refreshBtn.BorderColor = Theme.CardBorder;
+            refreshBtn.Radius = 2;
+            refreshBtn.FontSize = 11f;
+            refreshBtn.Bounds = new Rectangle(Pad + InnerW - 34, 37, 34, 28);
+            refreshBtn.Click += delegate { RefreshDeviceLists(); };
+
+            // OUTPUT DEVICES header
+            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 82);
+
+            dropdownsPanel = new Panel();
+            dropdownsPanel.BackColor = Theme.Bg;
+            dropdownsPanel.Location = new Point(Pad, 106);
+            dropdownsPanel.Width = InnerW;
+
+            addDeviceBtn = new ActionButton();
+            addDeviceBtn.Text = "+ Add device";
+            addDeviceBtn.FillColor = Theme.InputBg;
+            addDeviceBtn.HoverColor = Theme.InputHover;
+            addDeviceBtn.TextColor = Theme.Text;
+            addDeviceBtn.BorderColor = Theme.CardBorder;
+            addDeviceBtn.FontSize = 8.75f;
+            addDeviceBtn.TextStyle = FontStyle.Regular;
+            addDeviceBtn.Radius = 2;
+            addDeviceBtn.Size = new Size(106, 28);
+            addDeviceBtn.Click += delegate
+            {
+                if (slots.Count < MaxSlots)
+                {
+                    AudioDeviceInfo pick = PickUnusedDevice();
+                    if (pick == null)
+                    {
+                        SetStatus(Theme.Warn, "All connected audio devices are already added.");
+                        return;
+                    }
+                    OutputSlotConfig s = new OutputSlotConfig();
+                    s.DeviceId = pick.Id;
+                    s.DeviceName = pick.Name;
+                    s.IsBluetooth = pick.IsBluetooth;
+                    slots.Add(s);
+                    RebuildOutputControls();
+                    SaveSettings();
+                    if (engine.IsSharing) RestartSharing();
+                    else if (engine.IsTesting) engine.StartSyncTest(slots);
+                }
+            };
+
+            linkVolumesChk = new CheckBox();
+            linkVolumesChk.Text = "Link volumes";
+            linkVolumesChk.AutoSize = true;
+            linkVolumesChk.ForeColor = Theme.Text;
+            linkVolumesChk.BackColor = Theme.Bg;
+            linkVolumesChk.CheckedChanged += delegate { if (!suppressEvents) SaveSettings(); };
+
+            // TEST & SYNC AUDIO side-by-side right above Share Audio
+            int halfW = (InnerW - 10) / 2;
+            testBtn = new ActionButton();
+            testBtn.Text = "Test";
+            testBtn.FillColor = Theme.InputBg;
+            testBtn.HoverColor = Theme.InputHover;
+            testBtn.TextColor = Theme.Text;
+            testBtn.BorderColor = Theme.CardBorder;
+            testBtn.Radius = 2;
+            testBtn.FontSize = 9.5f;
+            testBtn.Size = new Size(halfW, 32);
+            testBtn.Click += delegate { ToggleTest(); };
+
+            syncBtn = new ActionButton();
+            syncBtn.Text = "Sync Audio";
+            syncBtn.FillColor = Theme.InputBg;
+            syncBtn.HoverColor = Theme.InputHover;
+            syncBtn.TextColor = Theme.Accent;
+            syncBtn.BorderColor = Theme.CardBorder;
+            syncBtn.Radius = 2;
+            syncBtn.FontSize = 9.5f;
+            syncBtn.TextStyle = FontStyle.Bold;
+            syncBtn.Size = new Size(InnerW - halfW - 10, 32);
+            syncBtn.Click += delegate { RunAutoSync(); };
+
+            // SHARE AUDIO primary button
+            shareBtn = new ActionButton();
+            shareBtn.Text = "Share Audio";
+            shareBtn.FillColor = Theme.Accent;
+            shareBtn.HoverColor = Theme.AccentHover;
+            shareBtn.TextColor = Theme.AccentText;
+            shareBtn.BorderColor = Color.Transparent;
+            shareBtn.Radius = 2;
+            shareBtn.FontSize = 10.5f;
+            shareBtn.TextStyle = FontStyle.Bold;
+            shareBtn.Size = new Size(InnerW, 40);
+            shareBtn.Click += delegate { ToggleShare(); };
+
+            // Per-device cards container
+            cardsPanel = new Panel();
+            cardsPanel.BackColor = Theme.Bg;
+            cardsPanel.Width = InnerW;
+
+            // Bottom status bar + Quit button in bottom-right corner
+            statusDot = new Label();
+            statusDot.Text = "\u25CF";
+            statusDot.AutoSize = true;
+            statusDot.ForeColor = Theme.Muted;
+            statusDot.BackColor = Theme.Bg;
+            statusDot.Font = Theme.Font(9f, FontStyle.Regular);
+
+            statusText = new Label();
+            statusText.Text = "Ready";
+            statusText.AutoSize = false;
+            statusText.AutoEllipsis = true;
+            statusText.ForeColor = Theme.Muted;
+            statusText.BackColor = Theme.Bg;
+            statusText.Font = Theme.Font(8.75f, FontStyle.Regular);
+
+            versionLbl = new Label();
+            versionLbl.Text = "v1.0.0";
+            versionLbl.AutoSize = true;
+            versionLbl.ForeColor = Theme.Muted;
+            versionLbl.BackColor = Theme.Bg;
+            versionLbl.Font = Theme.Font(8.25f, FontStyle.Regular);
+
+            quitBtn = new ActionButton();
+            quitBtn.Text = "Quit";
+            quitBtn.FillColor = Theme.InputBg;
+            quitBtn.HoverColor = Theme.StopBg;
+            quitBtn.TextColor = Theme.Text;
+            quitBtn.BorderColor = Theme.CardBorder;
+            quitBtn.Radius = 2;
+            quitBtn.FontSize = 8.5f;
+            quitBtn.TextStyle = FontStyle.Regular;
+            quitBtn.Size = new Size(54, 24);
+            quitBtn.Click += delegate { QuitApp(); };
+
+            Controls.AddRange(new Control[]
+            {
+                btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
+                outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
+                testBtn, syncBtn, shareBtn, cardsPanel,
+                statusDot, statusText, versionLbl, quitBtn
+            });
+        }
+
+        void BuildTray()
+        {
+            tray = new NotifyIcon();
+            tray.Text = "MultiHeadphone";
+            tray.Icon = Icon ?? SystemIcons.Application;
+            tray.Visible = true;
+            tray.DoubleClick += delegate { RestoreFromTray(); };
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripMenuItem openItem = new ToolStripMenuItem("Open MultiHeadphone");
+            openItem.Font = new Font(openItem.Font, FontStyle.Bold);
+            openItem.Click += delegate { RestoreFromTray(); };
+
+            trayShareItem = new ToolStripMenuItem("Share Audio");
+            trayShareItem.Click += delegate { ToggleShare(); };
+
+            trayTestItem = new ToolStripMenuItem("Test Sync");
+            trayTestItem.Click += delegate { ToggleTest(); };
+
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("Quit");
+            exitItem.Click += delegate { QuitApp(); };
+
+            menu.Items.Add(openItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(trayShareItem);
+            menu.Items.Add(trayTestItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(exitItem);
+            tray.ContextMenuStrip = menu;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        public void QuitApp()
+        {
+            reallyExit = true;
+            engine.Stop();
+            RestoreRealSpeakerIfNeeded();
+            if (tray != null) tray.Visible = false;
+            Close();
+        }
+
+        public void RestoreFromTray()
+        {
+            Show();
+            WindowState = FormWindowState.Normal;
+            TopMost = true;
+            TopMost = false;
+            BringToFront();
+            Activate();
+            try { SetForegroundWindow(Handle); } catch { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                // Close button keeps the app running in the background (system tray)
+                e.Cancel = true;
+                Hide();
+                if (!shownTrayTip)
+                {
+                    shownTrayTip = true;
+                    tray.ShowBalloonTip(2500, "MultiHeadphone",
+                        "Still running in the background. Double-click the tray icon to open, or right-click to exit.",
+                        ToolTipIcon.Info);
+                }
+                return;
+            }
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemThemeChanged;
+            if (taskbarTimer != null) { taskbarTimer.Stop(); taskbarTimer.Dispose(); }
+            if (saveTimer != null) { if (saveTimer.Enabled) WriteSettingsToDisk(); saveTimer.Stop(); saveTimer.Dispose(); }
+            engine.Dispose();
+            RestoreRealSpeakerIfNeeded();
+            if (tray != null) { tray.Visible = false; tray.Dispose(); }
+            base.OnFormClosing(e);
+        }
+
+        static Label MakeSectionLabel(string text, int x, int y)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.ForeColor = Theme.Muted;
+            l.BackColor = Theme.Bg;
+            l.Font = Theme.Font(8.5f, FontStyle.Bold);
+            l.Location = new Point(x, y);
+            return l;
+        }
+
+        void OnSystemThemeChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed) return;
+                    Theme.SyncWithWindows();
+                    ApplyThemeColors();
+                }));
+            }
+            catch { }
+        }
+
+        void ApplyThemeColors()
+        {
+            Theme.ApplyTitleBar(Handle);
+            BackColor = Theme.Bg;
+            ForeColor = Theme.Text;
+            btNoticeLbl.ForeColor = Theme.Warn;
+            btNoticeLbl.BackColor = Theme.WarnBg;
+            srcHdrLbl.ForeColor = Theme.Muted; srcHdrLbl.BackColor = Theme.Bg;
+            outHdrLbl.ForeColor = Theme.Muted; outHdrLbl.BackColor = Theme.Bg;
+            showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Bg;
+            linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Bg;
+            sourceCombo.BackColor = Theme.WindowBg; sourceCombo.ForeColor = Theme.Text;
+            dropdownsPanel.BackColor = Theme.Bg;
+            cardsPanel.BackColor = Theme.Bg;
+            statusDot.BackColor = Theme.Bg;
+            statusText.ForeColor = Theme.Muted; statusText.BackColor = Theme.Bg;
+            versionLbl.ForeColor = Theme.Muted; versionLbl.BackColor = Theme.Bg;
+
+            refreshBtn.FillColor = Theme.InputBg; refreshBtn.HoverColor = Theme.InputHover; refreshBtn.TextColor = Theme.Text; refreshBtn.BorderColor = Theme.CardBorder;
+            addDeviceBtn.FillColor = Theme.InputBg; addDeviceBtn.HoverColor = Theme.InputHover; addDeviceBtn.TextColor = Theme.Text; addDeviceBtn.BorderColor = Theme.CardBorder;
+            syncBtn.FillColor = Theme.InputBg; syncBtn.HoverColor = Theme.InputHover; syncBtn.TextColor = Theme.Accent; syncBtn.BorderColor = Theme.CardBorder;
+            quitBtn.FillColor = Theme.InputBg; quitBtn.HoverColor = Theme.StopBg; quitBtn.TextColor = Theme.Text; quitBtn.BorderColor = Theme.CardBorder;
+
+            RebuildOutputControls();
+            UpdateButtons();
+            Invalidate(true);
+        }
+
+        /// <summary>
+        /// Pre-assumes ~180ms of Bluetooth A2DP wireless delay when a Bluetooth device is selected
+        /// alongside a wired speaker (so wired speakers are pre-delayed to match Bluetooth out of the box).
+        /// </summary>
+        void PreAssumeBluetoothLatency(OutputSlotConfig newlySelectedBt)
+        {
+            if (newlySelectedBt == null || !newlySelectedBt.IsBluetooth) return;
+            newlySelectedBt.LatencyMs = 0;
+            foreach (OutputSlotConfig s in slots)
+            {
+                if (s != newlySelectedBt && !s.IsBluetooth && s.LatencyMs == 0)
+                    s.LatencyMs = 180;
+            }
+        }
+
+        static ComboBox MakeDarkCombo(int x, int y, int width)
+        {
+            ComboBox cb = new ComboBox();
+            cb.DropDownStyle = ComboBoxStyle.DropDownList;
+            cb.FlatStyle = FlatStyle.Standard;
+            cb.BackColor = Theme.WindowBg;
+            cb.ForeColor = Theme.Text;
+            cb.Font = Theme.Font(9.25f, FontStyle.Regular);
+            cb.Bounds = new Rectangle(x, y, width, 28);
+            return cb;
+        }
+
+        void RefreshDeviceLists()
+        {
+            LoadRenderAndCaptureLists();
+            PopulateSources();
+            RebuildOutputControls();
+        }
+
+        void LoadRenderAndCaptureLists()
+        {
+            renderDevices.Clear();
+            captureDevices.Clear();
+            virtualSpeakerId = null;
+            try
+            {
+                List<AudioDeviceInfo> allRender = AudioDevices.ListDevices(EDataFlow.Render);
+                StringBuilder sig = new StringBuilder();
+                foreach (AudioDeviceInfo d in allRender)
+                    sig.Append(d.Id).Append('|').Append(d.Name).Append(';');
+                lastDeviceListSignature = sig.ToString();
+
+                AudioDeviceInfo vd = AudioDevices.FindVirtualSpeaker(allRender);
+                if (vd != null) virtualSpeakerId = vd.Id;
+                foreach (AudioDeviceInfo d in allRender)
+                {
+                    // Hide the virtual MultiHeadphone speaker from Output Devices so you never feed it back into itself
+                    if (!d.IsVirtualCable) renderDevices.Add(d);
+                }
+            }
+            catch { }
+            try { captureDevices.AddRange(AudioDevices.ListDevices(EDataFlow.Capture)); } catch { }
+        }
+
+        void PopulateSources()
+        {
+            suppressEvents = true;
+            SourceItem prev = sourceCombo.SelectedItem as SourceItem;
+            string prevId = prev != null ? prev.Id : null;
+            uint prevPid = prev != null ? prev.ProcessId : 0;
+
+            sourceCombo.Items.Clear();
+            sourceCombo.Items.Add(new SourceItem { Id = null, ProcessId = 0, Name = "System Audio (All Apps)", Flow = EDataFlow.Render });
+
+            // List running apps with active audio sessions (or all windowed apps if "Show all" is ticked)
+            List<AudioAppInfo> apps = AudioDevices.ListAudioApps(showAllChk.Checked);
+            foreach (AudioAppInfo app in apps)
+                sourceCombo.Items.Add(new SourceItem { Id = null, ProcessId = app.ProcessId, Name = app.DisplayName, Flow = EDataFlow.Render });
+
+            // When "Show all" is checked, also include Microphone / Line-In inputs
+            if (showAllChk.Checked)
+            {
+                foreach (AudioDeviceInfo d in captureDevices)
+                    sourceCombo.Items.Add(new SourceItem { Id = d.Id, ProcessId = 0, Name = "[Input] " + d.Name, Flow = EDataFlow.Capture });
+            }
+
+            int selIdx = 0;
+            for (int i = 0; i < sourceCombo.Items.Count; i++)
+            {
+                SourceItem si = (SourceItem)sourceCombo.Items[i];
+                if (prevPid > 0 && si.ProcessId == prevPid) { selIdx = i; break; }
+                if (!string.IsNullOrEmpty(prevId) && string.Equals(si.Id, prevId, StringComparison.OrdinalIgnoreCase)) { selIdx = i; break; }
+            }
+            sourceCombo.SelectedIndex = selIdx;
+            suppressEvents = false;
+        }
+
+        AudioDeviceInfo PickUnusedDevice()
+        {
+            foreach (AudioDeviceInfo d in renderDevices)
+            {
+                bool used = false;
+                foreach (OutputSlotConfig s in slots)
+                    if (string.Equals(s.DeviceId, d.Id, StringComparison.OrdinalIgnoreCase)) { used = true; break; }
+                if (!used) return d;
+            }
+            return null;
+        }
+
+        bool IsUsedByOtherSlot(string deviceId, int myIndex)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return false;
+            for (int k = 0; k < slots.Count; k++)
+            {
+                if (k == myIndex) continue;
+                if (string.Equals(slots[k].DeviceId, deviceId, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        void RebuildOutputControls()
+        {
+            suppressEvents = true;
+
+            // Ensure every slot points to a valid, unique active device (no duplicates allowed)
+            HashSet<string> assigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool anyBluetooth = false;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                OutputSlotConfig s = slots[i];
+                AudioDeviceInfo found = FindRenderDevice(s.DeviceId);
+                if (found != null && assigned.Add(found.Id))
+                {
+                    s.DeviceName = found.Name;
+                    s.IsBluetooth = found.IsBluetooth;
+                }
+                else
+                {
+                    AudioDeviceInfo unused = null;
+                    foreach (AudioDeviceInfo d in renderDevices)
+                        if (!assigned.Contains(d.Id)) { unused = d; break; }
+                    if (unused != null)
+                    {
+                        s.DeviceId = unused.Id;
+                        s.DeviceName = unused.Name;
+                        s.IsBluetooth = unused.IsBluetooth;
+                        assigned.Add(unused.Id);
+                    }
+                    else
+                    {
+                        s.DeviceId = null;
+                        s.DeviceName = "(No other device connected)";
+                        s.IsBluetooth = false;
+                    }
+                }
+                if (s.IsBluetooth) anyBluetooth = true;
+            }
+
+            // Show "Bluetooth may not sync properly" banner at top when any selected output is Bluetooth
+            btNoticeLbl.Visible = anyBluetooth;
+            int topOffset = anyBluetooth ? 32 : 0;
+            srcHdrLbl.Location = new Point(Pad, 14 + topOffset);
+            showAllChk.Location = new Point(Pad + InnerW - 76, 12 + topOffset);
+            sourceCombo.Location = new Point(Pad, 38 + topOffset);
+            refreshBtn.Location = new Point(Pad + InnerW - 34, 37 + topOffset);
+            outHdrLbl.Location = new Point(Pad, 82 + topOffset);
+            dropdownsPanel.Location = new Point(Pad, 106 + topOffset);
+
+            // 1. Output device dropdowns (each dropdown only shows its own device + unused devices)
+            dropdownsPanel.SuspendLayout();
+            foreach (Control c in dropdownsPanel.Controls) c.Dispose();
+            dropdownsPanel.Controls.Clear();
+
+            int dy = 0;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                int slotIndex = i;
+                OutputSlotConfig slot = slots[i];
+                bool canRemove = slots.Count > 2;
+                int cbWidth = canRemove ? InnerW - 34 : InnerW;
+
+                ComboBox cb = MakeDarkCombo(0, dy, cbWidth);
+                int selected = -1;
+                for (int d = 0; d < renderDevices.Count; d++)
+                {
+                    AudioDeviceInfo dev = renderDevices[d];
+                    if (IsUsedByOtherSlot(dev.Id, slotIndex)) continue;
+                    int idx = cb.Items.Add(dev);
+                    if (string.Equals(dev.Id, slot.DeviceId, StringComparison.OrdinalIgnoreCase))
+                        selected = idx;
+                }
+                if (selected >= 0) cb.SelectedIndex = selected;
+                else if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+
+                cb.SelectedIndexChanged += delegate
+                {
+                    if (suppressEvents) return;
+                    AudioDeviceInfo chosen = cb.SelectedItem as AudioDeviceInfo;
+                    if (chosen != null)
+                    {
+                        slot.DeviceId = chosen.Id;
+                        slot.DeviceName = chosen.Name;
+                        slot.IsBluetooth = chosen.IsBluetooth;
+                        RebuildOutputControls();
+                        SaveSettings();
+                        if (engine.IsSharing) RestartSharing();
+                        else if (engine.IsTesting) engine.StartSyncTest(slots);
+                    }
+                };
+                dropdownsPanel.Controls.Add(cb);
+
+                if (canRemove)
+                {
+                    ActionButton rm = new ActionButton();
+                    rm.Text = "\u00D7";
+                    rm.FillColor = Theme.InputBg;
+                    rm.HoverColor = Theme.StopBg;
+                    rm.TextColor = Theme.Text;
+                    rm.BorderColor = Theme.CardBorder;
+                    rm.Radius = 6;
+                    rm.FontSize = 10f;
+                    rm.Bounds = new Rectangle(InnerW - 28, dy, 28, 28);
+                    rm.Click += delegate
+                    {
+                        slots.RemoveAt(slotIndex);
+                        RebuildOutputControls();
+                        SaveSettings();
+                        if (engine.IsSharing) RestartSharing();
+                        else if (engine.IsTesting) engine.StartSyncTest(slots);
+                    };
+                    dropdownsPanel.Controls.Add(rm);
+                }
+                dy += 36;
+            }
+            dropdownsPanel.Height = dy;
+            dropdownsPanel.ResumeLayout();
+
+            // Position buttons below dropdowns
+            int y = dropdownsPanel.Bottom + 4;
+            addDeviceBtn.Location = new Point(Pad, y);
+            addDeviceBtn.Enabled = (slots.Count < MaxSlots) && (PickUnusedDevice() != null);
+            linkVolumesChk.Location = new Point(Pad + InnerW - 102, y + 4);
+
+            y += 40;
+            testBtn.Location = new Point(Pad, y);
+            syncBtn.Location = new Point(Pad + testBtn.Width + 10, y);
+
+            y += 42;
+            shareBtn.Location = new Point(Pad, y);
+
+            cardsPanel.Location = new Point(Pad, shareBtn.Bottom + 14);
+            RebuildCardsOnly();
+
+            suppressEvents = false;
+        }
+
+        void RebuildCardsOnly()
+        {
+            cardsPanel.SuspendLayout();
+            foreach (Control c in cardsPanel.Controls) c.Dispose();
+            cardsPanel.Controls.Clear();
+
+            int cy = 0;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                OutputSlotConfig slot = slots[i];
+                int slotIdx = i;
+                RoundedCard card = new RoundedCard();
+                card.Bounds = new Rectangle(0, cy, InnerW, 114);
+
+                // Badge A / B / C / D
+                BadgeLabel badge = new BadgeLabel();
+                badge.Text = ((char)('A' + i)).ToString();
+                badge.BadgeColor = Theme.BadgeColors[i % Theme.BadgeColors.Length];
+                badge.Location = new Point(14, 14);
+
+                // Channel selector RIGHT BESIDE the device name (Stereo | Mono | L | R)
+                ChannelPill chPill = new ChannelPill();
+                chPill.Mode = slot.ChannelMode;
+                chPill.Location = new Point(InnerW - 14 - chPill.Width, 14);
+                chPill.ModeChanged += delegate
+                {
+                    slot.ChannelMode = chPill.Mode;
+                    SaveSettings();
+                };
+
+                // Device Name
+                Label nameLbl = new Label();
+                nameLbl.Text = string.IsNullOrEmpty(slot.DeviceName) ? "(No device)" : slot.DeviceName;
+                nameLbl.AutoSize = false;
+                nameLbl.AutoEllipsis = true;
+                nameLbl.ForeColor = Theme.Text;
+                nameLbl.BackColor = Theme.Card;
+                nameLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
+                nameLbl.Bounds = new Rectangle(46, 16, chPill.Left - 54, 22);
+
+                // Volume row
+                Label volLbl = new Label();
+                volLbl.Text = "Volume";
+                volLbl.ForeColor = Theme.Muted;
+                volLbl.BackColor = Theme.Card;
+                volLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
+                volLbl.Bounds = new Rectangle(14, 50, 56, 20);
+
+                Label volVal = new Label();
+                volVal.Text = slot.VolumePercent + "%";
+                volVal.TextAlign = ContentAlignment.MiddleRight;
+                volVal.ForeColor = Theme.Text;
+                volVal.BackColor = Theme.Card;
+                volVal.Font = Theme.Font(8.75f, FontStyle.Regular);
+                volVal.Bounds = new Rectangle(InnerW - 62, 48, 48, 22);
+
+                DarkSlider volSlider = new DarkSlider();
+                volSlider.Minimum = 0;
+                volSlider.Maximum = 100;
+                volSlider.Value = slot.VolumePercent;
+                volSlider.Tag = "vol_" + slotIdx;
+                volSlider.Bounds = new Rectangle(74, 48, InnerW - 142, 22);
+                volSlider.ValueChanged += delegate
+                {
+                    slot.VolumePercent = volSlider.Value;
+                    volVal.Text = volSlider.Value + "%";
+                    if (linkVolumesChk.Checked && !suppressEvents)
+                    {
+                        suppressEvents = true;
+                        for (int k = 0; k < slots.Count; k++)
+                        {
+                            slots[k].VolumePercent = volSlider.Value;
+                        }
+                        SyncLinkedVolumeControls(volSlider.Value, volSlider);
+                        suppressEvents = false;
+                    }
+                    SaveSettings();
+                };
+
+                // Latency row
+                Label latLbl = new Label();
+                latLbl.Text = "Latency";
+                latLbl.ForeColor = Theme.Muted;
+                latLbl.BackColor = Theme.Card;
+                latLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
+                latLbl.Bounds = new Rectangle(14, 80, 56, 20);
+
+                TextBox latBox = new TextBox();
+                latBox.Text = slot.LatencyMs.ToString();
+                latBox.BackColor = Theme.WindowBg;
+                latBox.ForeColor = Theme.Text;
+                latBox.BorderStyle = BorderStyle.FixedSingle;
+                latBox.TextAlign = HorizontalAlignment.Right;
+                latBox.Font = Theme.Font(8.75f, FontStyle.Regular);
+                latBox.Bounds = new Rectangle(InnerW - 64, 78, 50, 22);
+
+                DarkSlider latSlider = new DarkSlider();
+                latSlider.Minimum = 0;
+                latSlider.Maximum = 500;
+                latSlider.Value = Math.Min(500, slot.LatencyMs);
+                latSlider.Bounds = new Rectangle(74, 78, InnerW - 146, 22);
+                latSlider.ValueChanged += delegate
+                {
+                    slot.LatencyMs = latSlider.Value;
+                    if (latBox.Text != latSlider.Value.ToString()) latBox.Text = latSlider.Value.ToString();
+                    SaveSettings();
+                };
+
+                latBox.TextChanged += delegate
+                {
+                    int ms;
+                    if (int.TryParse(latBox.Text.Trim(), out ms))
+                    {
+                        ms = Math.Max(0, Math.Min(2000, ms));
+                        slot.LatencyMs = ms;
+                        int clampedSlider = Math.Min(500, ms);
+                        if (latSlider.Value != clampedSlider) latSlider.Value = clampedSlider;
+                        SaveSettings();
+                    }
+                };
+
+                card.Controls.AddRange(new Control[]
+                {
+                    badge, nameLbl, chPill,
+                    volLbl, volSlider, volVal,
+                    latLbl, latSlider, latBox
+                });
+                cardsPanel.Controls.Add(card);
+                cy += 124;
+            }
+
+            cardsPanel.Height = cy;
+            cardsPanel.ResumeLayout();
+
+            // Position footer and resize window height neatly
+            int footY = cardsPanel.Bottom + 10;
+            statusDot.Location = new Point(Pad, footY + 2);
+            statusText.Bounds = new Rectangle(Pad + 18, footY + 2, InnerW - 134, 20);
+            versionLbl.Location = new Point(Pad + InnerW - 106, footY + 4);
+            quitBtn.Location = new Point(Pad + InnerW - quitBtn.Width, footY);
+            ClientSize = new Size(InnerW + Pad * 2, footY + 34);
+        }
+
+        void SyncLinkedVolumeControls(int val, Control source)
+        {
+            foreach (Control card in cardsPanel.Controls)
+            {
+                foreach (Control c in card.Controls)
+                {
+                    DarkSlider ds = c as DarkSlider;
+                    if (ds != null && ds != source && ds.Tag is string && ((string)ds.Tag).StartsWith("vol_"))
+                    {
+                        ds.Value = val;
+                    }
+                }
+            }
+        }
+
+        AudioDeviceInfo FindRenderDevice(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            foreach (AudioDeviceInfo d in renderDevices)
+                if (string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase)) return d;
+            return null;
+        }
+
+        void ToggleShare()
+        {
+            if (engine.IsSharing)
+            {
+                engine.Stop();
+                if (switchedToVirtual) RestoreRealSpeakerIfNeeded();
+                SetStatus(Theme.Muted, "Ready");
+            }
+            else
+            {
+                resumeShareAfterTest = false;
+                if (!string.IsNullOrEmpty(virtualSpeakerId))
+                {
+                    try
+                    {
+                        string curDef = AudioDevices.GetDefaultDeviceId(EDataFlow.Render);
+                        if (!string.Equals(curDef, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            previousDefaultId = curDef;
+                            AudioDevices.SetDefaultRenderDevice(virtualSpeakerId);
+                            lastObservedDefaultId = virtualSpeakerId;
+                            switchedToVirtual = true;
+                        }
+                    }
+                    catch { }
+                }
+                RestartSharing();
+            }
+            UpdateButtons();
+        }
+
+        void RestartSharing()
+        {
+            try
+            {
+                SourceItem src = sourceCombo.SelectedItem as SourceItem;
+                string srcId = src != null ? src.Id : null;
+                uint srcPid = src != null ? src.ProcessId : 0;
+                EDataFlow srcFlow = src != null ? src.Flow : EDataFlow.Render;
+
+                // When "System Audio (All Apps)" is selected and our virtual speaker is the Windows default, capture from it cleanly
+                if (srcPid == 0 && string.IsNullOrEmpty(srcId) && !string.IsNullOrEmpty(virtualSpeakerId))
+                {
+                    string curDef = AudioDevices.GetDefaultDeviceId(EDataFlow.Render);
+                    if (string.Equals(curDef, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        srcId = virtualSpeakerId;
+                        srcFlow = EDataFlow.Render;
+                    }
+                }
+                engine.StartSharing(srcId, srcFlow, srcPid, slots);
+                string statusMsg = srcPid > 0
+                    ? ("Sharing " + src.Name)
+                    : (string.Equals(srcId, virtualSpeakerId, StringComparison.OrdinalIgnoreCase)
+                        ? "Streaming from MultiHeadphone speaker"
+                        : "Sharing audio");
+                SetStatus(Theme.Good, statusMsg);
+            }
+            catch (Exception ex)
+            {
+                SetStatus(Theme.Warn, ex.Message);
+            }
+            UpdateButtons();
+        }
+
+        void ToggleTest()
+        {
+            if (engine.IsTesting)
+            {
+                engine.Stop();
+                if (resumeShareAfterTest)
+                {
+                    resumeShareAfterTest = false;
+                    RestartSharing();
+                }
+                else
+                {
+                    SetStatus(Theme.Muted, "Ready");
+                }
+            }
+            else
+            {
+                resumeShareAfterTest = engine.IsSharing;
+                try
+                {
+                    engine.StartSyncTest(slots);
+                    SetStatus(Theme.TestActiveBg, "Testing sync: single beep + steady tone = in sync; wavering = adjust Latency");
+                }
+                catch (Exception ex)
+                {
+                    SetStatus(Theme.Warn, ex.Message);
+                }
+            }
+            UpdateButtons();
+        }
+
+        void RunAutoSync()
+        {
+            if (isAutoSyncing) return;
+            isAutoSyncing = true;
+            bool wasSharing = engine.IsSharing;
+            engine.Stop();
+            UpdateButtons();
+            SetStatus(Theme.Accent, "Sync Audio: starting acoustic measurement...");
+
+            List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
+            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
+            {
+                AutoSyncResult result = AutoSync.MeasureAndCompute(engine, snapshot, delegate(string msg)
+                {
+                    if (!IsDisposed)
+                    {
+                        try { BeginInvoke(new Action(delegate { SetStatus(Theme.Accent, msg); })); } catch { }
+                    }
+                });
+
+                if (!IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            isAutoSyncing = false;
+                            if (result.Success && result.DelaysMs != null)
+                            {
+                                for (int i = 0; i < Math.Min(slots.Count, result.DelaysMs.Length); i++)
+                                    slots[i].LatencyMs = result.DelaysMs[i];
+                                RebuildCardsOnly();
+                                SaveSettings();
+                                SetStatus(Theme.Good, result.Message);
+                            }
+                            else
+                            {
+                                SetStatus(Theme.Warn, result.Message ?? "Sync Audio failed.");
+                            }
+                            if (wasSharing)
+                            {
+                                RestartSharing();
+                                if (result.Success) SetStatus(Theme.Good, result.Message);
+                            }
+                            UpdateButtons();
+                        }));
+                    }
+                    catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void UpdateButtons()
+        {
+            testBtn.Enabled = !isAutoSyncing;
+            syncBtn.Enabled = !isAutoSyncing;
+            shareBtn.Enabled = !isAutoSyncing;
+            syncBtn.Text = isAutoSyncing ? "Syncing..." : "Sync Audio";
+            syncBtn.Invalidate();
+            if (engine.IsSharing)
+            {
+                shareBtn.Text = "Stop Sharing";
+                shareBtn.FillColor = Theme.StopBg;
+                shareBtn.HoverColor = Theme.StopHover;
+                shareBtn.TextColor = Color.White;
+                trayShareItem.Text = "Stop Sharing";
+            }
+            else
+            {
+                shareBtn.Text = "Share Audio";
+                shareBtn.FillColor = Theme.Accent;
+                shareBtn.HoverColor = Theme.AccentHover;
+                shareBtn.TextColor = Theme.AccentText;
+                trayShareItem.Text = "Share Audio";
+            }
+            shareBtn.Invalidate();
+
+            if (engine.IsTesting)
+            {
+                testBtn.Text = "Stop Test";
+                testBtn.FillColor = Theme.TestActiveBg;
+                testBtn.HoverColor = Theme.Good;
+                testBtn.TextColor = Color.White;
+                testBtn.BorderColor = Color.Transparent;
+                trayTestItem.Text = "Stop Test";
+            }
+            else
+            {
+                testBtn.Text = "Test";
+                testBtn.FillColor = Theme.InputBg;
+                testBtn.HoverColor = Theme.InputHover;
+                testBtn.TextColor = Theme.Text;
+                testBtn.BorderColor = Theme.CardBorder;
+                trayTestItem.Text = "Test Sync";
+            }
+            testBtn.Invalidate();
+        }
+
+        void SetStatus(Color dotColor, string msg)
+        {
+            statusDot.ForeColor = dotColor;
+            statusText.Text = msg;
+        }
+
+        void LoadDevicesAndSettings()
+        {
+            LoadRenderAndCaptureLists();
+
+            suppressEvents = true;
+            try
+            {
+                if (File.Exists(SettingsPath))
+                {
+                    List<OutputSlotConfig> loaded = new List<OutputSlotConfig>();
+                    int count = 2;
+                    foreach (string raw in File.ReadAllLines(SettingsPath, Encoding.UTF8))
+                    {
+                        string line = raw.Trim();
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0 || line.StartsWith("#")) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k == "LinkVolumes") linkVolumesChk.Checked = (v == "1");
+                        else if (k == "ShowAll") showAllChk.Checked = (v == "1");
+                        else if (k == "SlotCount")
+                        {
+                            int c;
+                            if (int.TryParse(v, out c) && c >= 2 && c <= MaxSlots) count = c;
+                        }
+                    }
+                    while (loaded.Count < count) loaded.Add(new OutputSlotConfig());
+                    foreach (string raw in File.ReadAllLines(SettingsPath, Encoding.UTF8))
+                    {
+                        string line = raw.Trim();
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0 || line.StartsWith("#")) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k.StartsWith("Slot"))
+                        {
+                            int dot = k.IndexOf('.');
+                            int idx;
+                            if (dot > 4 && int.TryParse(k.Substring(4, dot - 4), out idx) && idx >= 0 && idx < loaded.Count)
+                            {
+                                string prop = k.Substring(dot + 1);
+                                int n;
+                                ChannelMode cm;
+                                if (prop == "Id") loaded[idx].DeviceId = v;
+                                else if (prop == "Volume" && int.TryParse(v, out n)) loaded[idx].VolumePercent = Math.Max(0, Math.Min(100, n));
+                                else if (prop == "Latency" && int.TryParse(v, out n)) loaded[idx].LatencyMs = Math.Max(0, Math.Min(2000, n));
+                                else if (prop == "Channel" && Enum.TryParse<ChannelMode>(v, true, out cm)) loaded[idx].ChannelMode = cm;
+                            }
+                        }
+                    }
+                    if (loaded.Count >= 2)
+                    {
+                        slots.Clear();
+                        slots.AddRange(loaded);
+                    }
+                }
+            }
+            catch { }
+            PopulateSources();
+            suppressEvents = false;
+        }
+
+        void WriteSettingsToDisk()
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# MultiHeadphone settings");
+                sb.AppendLine("LinkVolumes=" + (linkVolumesChk.Checked ? "1" : "0"));
+                sb.AppendLine("ShowAll=" + (showAllChk.Checked ? "1" : "0"));
+                sb.AppendLine("SlotCount=" + slots.Count);
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    sb.AppendLine("Slot" + i + ".Id=" + (slots[i].DeviceId ?? ""));
+                    sb.AppendLine("Slot" + i + ".Volume=" + slots[i].VolumePercent);
+                    sb.AppendLine("Slot" + i + ".Latency=" + slots[i].LatencyMs);
+                    sb.AppendLine("Slot" + i + ".Channel=" + slots[i].ChannelMode);
+                }
+                File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+}
