@@ -1112,6 +1112,7 @@ namespace MultiHeadphone
                 bool useTone = false;
                 bool useBoost = false;
                 double boostEnv = 0.0;
+                double toneEnv = 0.0;
                 byte[] outBytes = new byte[bufferFrameCount * wf.BlockAlign];
 
                 while (running)
@@ -1254,13 +1255,13 @@ namespace MultiHeadphone
                             toneAir.Reset();
                             if (curTone == (int)SlotToneMode.Bass)
                             {
-                                // Marshall / MacBook style: sub-42Hz rumble guard so small speakers never crumble,
-                                // tight +3.8dB punch at 95Hz, clean 270Hz mud scoop, crisp 5.2kHz presence
-                                toneLow.SetHighPass(outRate, 42.0, 0.707);
-                                toneMid.SetPeaking(outRate, 95.0, 0.75, 3.8);
-                                toneHigh.SetPeaking(outRate, 270.0, 1.1, -2.0);
-                                toneAir.SetHighShelf(outRate, 5200.0, 1.8, 0.707);
-                                tonePreGain = 0.65f;
+                                // Marshall / MacBook style: sub-35Hz rumble guard, deep +6dB bass shelf up to 130Hz,
+                                // clean 260Hz mud scoop, smooth natural highs (comfortable loudness, rich bass)
+                                toneLow.SetHighPass(outRate, 35.0, 0.707);
+                                toneMid.SetLowShelf(outRate, 130.0, 6.0, 0.707);
+                                toneHigh.SetPeaking(outRate, 260.0, 1.0, -2.5);
+                                toneAir.SetHighShelf(outRate, 4500.0, -0.5, 0.707);
+                                tonePreGain = 0.72f;
                                 useTone = true;
                             }
                             else if (curTone == (int)SlotToneMode.Treble)
@@ -1377,8 +1378,21 @@ namespace MultiHeadphone
                                 toneMid.Process(ref oL, ref oR);
                                 toneHigh.Process(ref oL, ref oR);
                                 toneAir.Process(ref oL, ref oR);
-                                oL = SoftLimit(oL * tonePreGain);
-                                oR = SoftLimit(oR * tonePreGain);
+                                oL *= tonePreGain;
+                                oR *= tonePreGain;
+                                double tPeak = Math.Max(Math.Abs(oL), Math.Abs(oR));
+                                if (tPeak > toneEnv)
+                                    toneEnv = toneEnv * 0.80 + tPeak * 0.20;
+                                else
+                                    toneEnv = toneEnv * 0.9993 + tPeak * 0.0007;
+                                if (toneEnv > 0.92)
+                                {
+                                    float lim = (float)(0.92 / toneEnv);
+                                    oL *= lim;
+                                    oR *= lim;
+                                }
+                                oL = SoftLimit(oL);
+                                oR = SoftLimit(oR);
                             }
                             if (useBoost)
                             {
@@ -1386,13 +1400,13 @@ namespace MultiHeadphone
                                 oR *= presetPreGain;
                                 if (curBoost)
                                 {
-                                    // Smooth dynamic loudness booster (fast attack, musical release)
+                                    // Smooth dynamic loudness booster (moderate +2.4dB lift, no harsh clipping)
                                     double peak = Math.Max(Math.Abs(oL), Math.Abs(oR));
                                     if (peak > boostEnv)
                                         boostEnv = boostEnv * 0.85 + peak * 0.15;
                                     else
                                         boostEnv = boostEnv * 0.9994 + peak * 0.0006;
-                                    double boostGain = 1.65;
+                                    double boostGain = 1.32;
                                     if (boostEnv * boostGain > 0.92)
                                         boostGain = 0.92 / Math.Max(0.01, boostEnv);
                                     oL = SoftLimit((float)(oL * boostGain));
