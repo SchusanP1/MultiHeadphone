@@ -19,7 +19,7 @@ namespace MultiHeadphone
     internal static class AutoSync
     {
         const int Sr = 48000;
-        const double ChirpSec = 0.070;
+        const double ChirpSec = 0.120;
         const int CorrRate = 12000;
 
         static volatile bool feedRunning;
@@ -34,35 +34,48 @@ namespace MultiHeadphone
         public static AutoSyncResult MeasureAndCompute(AudioEngine engine, List<OutputSlotConfig> slots, Action<string> progress)
         {
             AutoSyncResult res = new AutoSyncResult();
-            if (slots == null || slots.Count < 2)
+            List<OutputSlotConfig> activeSlots = new List<OutputSlotConfig>();
+            List<int> origIndices = new List<int>();
+            if (slots != null)
+            {
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    if (slots[i] != null && !string.IsNullOrEmpty(slots[i].DeviceId))
+                    {
+                        activeSlots.Add(slots[i]);
+                        origIndices.Add(i);
+                    }
+                }
+            }
+            if (activeSlots.Count < 2)
             {
                 res.Message = "Select at least 2 output devices to sync.";
                 return res;
             }
 
-            string micId = AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
+            string micId = SelectSyncMicrophoneId();
             if (string.IsNullOrEmpty(micId))
             {
                 res.Message = "No active microphone found for Sync Audio.";
                 return res;
             }
 
-            int n = slots.Count;
+            int n = activeSlots.Count;
             int[] savedLatency = new int[n];
             int[] savedVolume = new int[n];
             ChannelMode[] savedChannel = new ChannelMode[n];
             for (int i = 0; i < n; i++)
             {
-                savedLatency[i] = slots[i].LatencyMs;
-                savedVolume[i] = slots[i].VolumePercent;
-                savedChannel[i] = slots[i].ChannelMode;
-                slots[i].LatencyMs = 0;
-                slots[i].ChannelMode = ChannelMode.Stereo; // put all speakers in Stereo mode for sync
-                if (slots[i].VolumePercent < 75) slots[i].VolumePercent = 85; // ensure audible during sync
-                slots[i].MutedForSync = true;
+                savedLatency[i] = activeSlots[i].LatencyMs;
+                savedVolume[i] = activeSlots[i].VolumePercent;
+                savedChannel[i] = activeSlots[i].ChannelMode;
+                activeSlots[i].LatencyMs = 0;
+                activeSlots[i].ChannelMode = ChannelMode.Stereo; // put all speakers in Stereo mode for sync
+                activeSlots[i].VolumePercent = 100; // maximize audibility for quiet wired headphones during sync
+                activeSlots[i].MutedForSync = true;
             }
 
-            float[] chirp48k = BuildLogChirp(Sr, ChirpSec, 800.0, 4500.0);
+            float[] chirp48k = BuildLogChirp(Sr, ChirpSec, 500.0, 3200.0);
             float[] confirmBeep = BuildConfirmBeep(Sr);
 
             Thread feederThread = null;
@@ -83,7 +96,7 @@ namespace MultiHeadphone
                 Thread.Sleep(250); // let audio & room echo settle completely
 
                 // 1. Start ALL output devices through the exact same AudioEngine RenderLoop
-                engine.StartExternalFeed(slots, Sr);
+                engine.StartExternalFeed(activeSlots, Sr);
                 StereoRingBuffer rb = engine.ActiveRing;
                 rb.WriteSilence((int)(Sr * 0.070)); // 70ms pre-fill
 
@@ -110,41 +123,41 @@ namespace MultiHeadphone
                 micThread.SetApartmentState(ApartmentState.MTA);
                 micThread.Start();
 
-                micReady.WaitOne(1200);
+                micReady.WaitOne(2500);
                 if (micErr != null)
                 {
                     res.Message = micErr;
-                    RestoreSlots(slots, savedLatency);
+                    RestoreSlots(activeSlots, savedLatency);
                     return res;
                 }
 
                 Thread.Sleep(80);
 
-                // 4. Play 3 interleaved rounds of chirps (one speaker soloed at a time while others stay warm & silent)
-                const int rounds = 3;
+                // 4. Play 4 interleaved rounds of chirps (one speaker soloed at a time while others stay warm & silent)
+                const int rounds = 4;
                 long[,] emitFrames = new long[n, rounds];
 
                 for (int r = 0; r < rounds; r++)
                 {
                     for (int i = 0; i < n; i++)
                     {
-                        char letter = (char)('A' + i);
+                        char letter = (char)('A' + origIndices[i]);
                         if (progress != null)
                             progress("Sync Audio: measuring " + letter + " (round " + (r + 1) + "/" + rounds + ")...");
 
-                        for (int k = 0; k < n; k++) slots[k].MutedForSync = (k != i);
-                        Thread.Sleep(60);
+                        for (int k = 0; k < n; k++) activeSlots[k].MutedForSync = (k != i);
+                        Thread.Sleep(150); // allow Bluetooth A2DP fade-in / wake-up before chirp
 
                         emitFrames[i, r] = TriggerChirp(chirp48k);
-                        Thread.Sleep(460); // wait for chirp to finish + acoustic decay
+                        Thread.Sleep(780); // wait for chirp to finish + high-latency Bluetooth + acoustic decay
 
-                        slots[i].MutedForSync = true;
+                        activeSlots[i].MutedForSync = true;
                         Thread.Sleep(40);
                     }
                 }
 
                 // Finish recording tail
-                Thread.Sleep(150);
+                Thread.Sleep(220);
                 micRunning = false;
                 micThread.Join(1000);
                 micThread = null;
@@ -152,14 +165,16 @@ namespace MultiHeadphone
                 if (micSamples.Count < micRate)
                 {
                     res.Message = "Microphone did not capture enough audio.";
-                    RestoreSlots(slots, savedLatency);
+                    RestoreSlots(activeSlots, savedLatency);
                     return res;
                 }
 
-                // 5. Analyze the SINGLE continuous recording with matched-filter cross-correlation
+                // 5. Analyze the SINGLE continuous recording with normalized matched-filter cross-correlation
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
-                float[] rec12k = Downsample(micSamples, micRate, CorrRate);
-                float[] refChirp = BuildLogChirp(CorrRate, ChirpSec, 800.0, 4500.0);
+                float[] rec12k = HighPass(Downsample(micSamples, micRate, CorrRate));
+                float[] refChirp = HighPass(BuildLogChirp(CorrRate, ChirpSec, 500.0, 3200.0));
+                double refEnergy = 0;
+                for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
                 double[] medianLagMs = new double[n];
                 for (int i = 0; i < n; i++)
@@ -168,13 +183,15 @@ namespace MultiHeadphone
                     for (int r = 0; r < rounds; r++)
                     {
                         double nominalIdx = (emitFrames[i, r] - micStartRingFrame) * ((double)CorrRate / Sr);
-                        int sStart = Math.Max(0, (int)Math.Floor(nominalIdx - CorrRate * 0.030));
-                        int sEnd = Math.Min(rec12k.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + CorrRate * 0.450));
+                        int sStart = Math.Max(0, (int)Math.Floor(nominalIdx + CorrRate * 0.020));
+                        int sEnd = Math.Min(rec12k.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + CorrRate * 0.750));
                         if (sEnd <= sStart) continue;
 
                         int bestIdx;
                         double snr;
-                        if (FindChirpPeak(rec12k, refChirp, sStart, sEnd, out bestIdx, out snr) && snr >= 3.0)
+                        double ncc;
+                        if (FindChirpPeak(rec12k, refChirp, refEnergy, sStart, sEnd, out bestIdx, out snr, out ncc)
+                            && ((ncc >= 0.18 && snr >= 1.8) || (ncc >= 0.12 && snr >= 2.3)))
                         {
                             double lag = (bestIdx - nominalIdx) * (1000.0 / CorrRate);
                             lags.Add(lag);
@@ -183,13 +200,31 @@ namespace MultiHeadphone
 
                     if (lags.Count == 0)
                     {
-                        res.Message = "Could not clearly hear device " + (char)('A' + i) + ". Turn up volume and try again.";
-                        RestoreSlots(slots, savedLatency);
+                        res.Message = "Could not clearly hear device " + (char)('A' + origIndices[i]) + ". Hold it closer to mic and try again.";
+                        RestoreSlots(activeSlots, savedLatency);
                         return res;
                     }
 
+                    // Pick the tightest cluster of lags within 25ms so an outlier round never skews sync
                     lags.Sort();
-                    medianLagMs[i] = lags[lags.Count / 2];
+                    List<double> bestCluster = new List<double>();
+                    for (int a = 0; a < lags.Count; a++)
+                    {
+                        List<double> cur = new List<double>();
+                        for (int b = 0; b < lags.Count; b++)
+                        {
+                            if (Math.Abs(lags[b] - lags[a]) <= 25.0) cur.Add(lags[b]);
+                        }
+                        if (cur.Count > bestCluster.Count) bestCluster = cur;
+                    }
+                    if (lags.Count >= 2 && bestCluster.Count < 2)
+                    {
+                        res.Message = "Inconsistent sync reading on device " + (char)('A' + origIndices[i]) + ". Hold it closer to mic and try again.";
+                        RestoreSlots(activeSlots, savedLatency);
+                        return res;
+                    }
+                    bestCluster.Sort();
+                    medianLagMs[i] = bestCluster[bestCluster.Count / 2];
                 }
 
                 // 6. Compute relative delays: slowest speaker = 0 ms, faster speakers = (maxLag - ownLag)
@@ -197,17 +232,17 @@ namespace MultiHeadphone
                 for (int i = 1; i < n; i++)
                     if (medianLagMs[i] > maxLag) maxLag = medianLagMs[i];
 
-                res.DelaysMs = new int[n];
+                res.DelaysMs = new int[slots.Count];
                 List<string> summary = new List<string>();
                 for (int i = 0; i < n; i++)
                 {
                     int d = (int)Math.Round(maxLag - medianLagMs[i]);
                     if (d < 0) d = 0;
-                    if (d > 500) d = 500;
-                    res.DelaysMs[i] = d;
-                    slots[i].LatencyMs = d;
-                    slots[i].MutedForSync = false;
-                    summary.Add(((char)('A' + i)) + "=" + d + "ms");
+                    if (d > 1000) d = 1000;
+                    res.DelaysMs[origIndices[i]] = d;
+                    activeSlots[i].LatencyMs = d;
+                    activeSlots[i].MutedForSync = false;
+                    summary.Add(((char)('A' + origIndices[i])) + "=" + d + "ms");
                 }
 
                 // 7. Play ONE simultaneous confirmation beep with the new synced latencies so user hears them locked!
@@ -221,17 +256,17 @@ namespace MultiHeadphone
             }
             catch (Exception ex)
             {
-                RestoreSlots(slots, savedLatency);
+                RestoreSlots(activeSlots, savedLatency);
                 res.Message = "Sync Audio error: " + ex.Message;
                 return res;
             }
             finally
             {
-                for (int i = 0; i < slots.Count; i++)
+                for (int i = 0; i < activeSlots.Count; i++)
                 {
-                    slots[i].MutedForSync = false;
-                    if (i < savedChannel.Length) slots[i].ChannelMode = savedChannel[i];
-                    if (i < savedVolume.Length) slots[i].VolumePercent = savedVolume[i];
+                    activeSlots[i].MutedForSync = false;
+                    if (i < savedChannel.Length) activeSlots[i].ChannelMode = savedChannel[i];
+                    if (i < savedVolume.Length) activeSlots[i].VolumePercent = savedVolume[i];
                 }
                 micRunning = false;
                 feedRunning = false;
@@ -305,8 +340,13 @@ namespace MultiHeadphone
                             }
                             else
                             {
-                                Array.Clear(bufL, 0, chunk);
-                                Array.Clear(bufR, 0, chunk);
+                                // Tiny inaudible dither keeps Bluetooth A2DP DACs awake between chirps
+                                for (int i = 0; i < chunk; i++)
+                                {
+                                    float d = ((i & 1) == 0) ? 3e-6f : -3e-6f;
+                                    bufL[i] = d;
+                                    bufR[i] = d;
+                                }
                             }
                         }
                         rb.WriteFrames(bufL, bufR, chunk);
@@ -373,9 +413,16 @@ namespace MultiHeadphone
                             if (raw.Length < bytes) raw = new byte[bytes];
                             bool silent = (flags & AudioClientBufferFlags.Silent) != 0 || data == IntPtr.Zero;
                             if (!silent) Marshal.Copy(data, raw, 0, bytes);
-                            int stride = ch * bps;
+                            int stride = Math.Max(ch * bps, (int)wf.BlockAlign);
                             for (int i = 0; i < count; i++)
-                                dst.Add(silent ? 0f : ReadSample(raw, i * stride, bps, isFloat));
+                            {
+                                if (silent) { dst.Add(0f); continue; }
+                                float sumCh = 0f;
+                                int frameOff = i * stride;
+                                for (int c = 0; c < ch; c++)
+                                    sumCh += ReadSample(raw, frameOff + c * bps, bps, isFloat);
+                                dst.Add(sumCh / ch);
+                            }
                         }
                         finally { cap.ReleaseBuffer(frames); }
                         if (cap.GetNextPacketSize(out pkt) != 0) break;
@@ -395,21 +442,70 @@ namespace MultiHeadphone
             }
         }
 
-        static bool FindChirpPeak(float[] rec, float[] refChirp, int start, int end, out int bestIdx, out double snr)
+        static string SelectSyncMicrophoneId()
+        {
+            string defId = AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
+            try
+            {
+                List<AudioDeviceInfo> mics = AudioDevices.ListDevices(EDataFlow.Capture);
+                AudioDeviceInfo defMic = null;
+                foreach (AudioDeviceInfo m in mics)
+                {
+                    if (string.Equals(m.Id, defId, StringComparison.OrdinalIgnoreCase)) { defMic = m; break; }
+                }
+                bool defIsBt = defMic != null && (defMic.IsBluetooth ||
+                    (defMic.Name != null && defMic.Name.IndexOf("Hands-Free", StringComparison.OrdinalIgnoreCase) >= 0));
+                if (defIsBt)
+                {
+                    foreach (AudioDeviceInfo m in mics)
+                    {
+                        bool isBt = m.IsBluetooth ||
+                            (m.Name != null && m.Name.IndexOf("Hands-Free", StringComparison.OrdinalIgnoreCase) >= 0);
+                        if (!isBt) return m.Id;
+                    }
+                }
+            }
+            catch { }
+            return defId;
+        }
+
+        static float[] HighPass(float[] src)
+        {
+            float[] dst = new float[src.Length];
+            float prev = 0f;
+            for (int i = 0; i < src.Length; i++)
+            {
+                dst[i] = src[i] - 0.95f * prev;
+                prev = src[i];
+            }
+            return dst;
+        }
+
+        static bool FindChirpPeak(float[] rec, float[] refChirp, double refEnergy, int start, int end,
+            out int bestIdx, out double snr, out double bestNcc)
         {
             bestIdx = start;
+            bestNcc = 0;
             double best = 0;
-            double sum = 0;
-            int cnt = 0;
+            int step = 2;
+            int len = (end - start) / step + 1;
+            double[] mags = new double[len];
 
-            for (int i = start; i <= end; i += 2)
+            int k = 0;
+            for (int i = start; i <= end; i += step)
             {
                 double dot = 0;
-                for (int j = 0; j < refChirp.Length; j++) dot += rec[i + j] * refChirp[j];
-                double a = Math.Abs(dot);
-                sum += a;
-                cnt++;
-                if (a > best) { best = a; bestIdx = i; }
+                double winEnergy = 0;
+                for (int j = 0; j < refChirp.Length; j++)
+                {
+                    float s = rec[i + j];
+                    dot += s * refChirp[j];
+                    winEnergy += s * s;
+                }
+                double denom = Math.Sqrt(winEnergy * refEnergy + 1e-12);
+                double ncc = Math.Abs(dot) / denom;
+                mags[k++] = ncc;
+                if (ncc > best) { best = ncc; bestIdx = i; }
             }
 
             int f0 = Math.Max(start, bestIdx - 4);
@@ -417,12 +513,33 @@ namespace MultiHeadphone
             for (int i = f0; i <= f1; i++)
             {
                 double dot = 0;
-                for (int j = 0; j < refChirp.Length; j++) dot += rec[i + j] * refChirp[j];
-                double a = Math.Abs(dot);
-                if (a > best) { best = a; bestIdx = i; }
+                double winEnergy = 0;
+                for (int j = 0; j < refChirp.Length; j++)
+                {
+                    float s = rec[i + j];
+                    dot += s * refChirp[j];
+                    winEnergy += s * s;
+                }
+                double denom = Math.Sqrt(winEnergy * refEnergy + 1e-12);
+                double ncc = Math.Abs(dot) / denom;
+                if (ncc > best) { best = ncc; bestIdx = i; }
             }
 
-            double avg = cnt > 0 ? (sum / cnt) : 0;
+            bestNcc = best;
+            // Compute noise floor excluding +/-20ms around the peak
+            int guard = (int)(CorrRate * 0.020);
+            double noiseSum = 0;
+            int noiseCnt = 0;
+            for (int idx = 0; idx < k; idx++)
+            {
+                int pos = start + idx * step;
+                if (Math.Abs(pos - bestIdx) > guard)
+                {
+                    noiseSum += mags[idx];
+                    noiseCnt++;
+                }
+            }
+            double avg = noiseCnt > 0 ? (noiseSum / noiseCnt) : 0;
             snr = avg > 1e-8 ? (best / avg) : 0;
             return snr > 0;
         }
@@ -438,7 +555,7 @@ namespace MultiHeadphone
                 double t = (double)i / sr;
                 double phase = 2.0 * Math.PI * f0 * (Math.Pow(k, t) - 1.0) / lnK;
                 double win = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (len - 1)));
-                arr[i] = (float)(0.55 * win * Math.Sin(phase));
+                arr[i] = (float)(0.85 * win * Math.Sin(phase));
             }
             return arr;
         }

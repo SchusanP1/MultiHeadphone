@@ -682,6 +682,68 @@ namespace MultiHeadphone
             return (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
         }
 
+        /// <summary>Gets the master volume (0..100, or 0 if muted) of the given or default render device.</summary>
+        public static int GetMasterVolumePercent(string deviceId)
+        {
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IAudioEndpointVolume epVol = null;
+            try
+            {
+                if (string.IsNullOrEmpty(deviceId)) deviceId = GetDefaultDeviceId(EDataFlow.Render);
+                if (string.IsNullOrEmpty(deviceId)) return 100;
+                en = CreateEnumerator();
+                if (en.GetDevice(deviceId, out dev) != 0 || dev == null) return 100;
+                Guid iid = AudioGuids.IID_IAudioEndpointVolume;
+                object obj;
+                if (dev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out obj) != 0 || obj == null) return 100;
+                epVol = (IAudioEndpointVolume)obj;
+                bool muted = false;
+                float level = 1.0f;
+                epVol.GetMute(out muted);
+                epVol.GetMasterVolumeLevelScalar(out level);
+                if (muted) return 0;
+                return Math.Max(0, Math.Min(100, (int)Math.Round(level * 100.0)));
+            }
+            catch { return 100; }
+            finally
+            {
+                if (epVol != null) Marshal.ReleaseComObject(epVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        /// <summary>Sets the master volume (0..100) of the given or default render device.</summary>
+        public static void SetMasterVolumePercent(string deviceId, int percent)
+        {
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IAudioEndpointVolume epVol = null;
+            try
+            {
+                if (string.IsNullOrEmpty(deviceId)) deviceId = GetDefaultDeviceId(EDataFlow.Render);
+                if (string.IsNullOrEmpty(deviceId)) return;
+                en = CreateEnumerator();
+                if (en.GetDevice(deviceId, out dev) != 0 || dev == null) return;
+                Guid iid = AudioGuids.IID_IAudioEndpointVolume;
+                object obj;
+                if (dev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out obj) != 0 || obj == null) return;
+                epVol = (IAudioEndpointVolume)obj;
+                int clamped = Math.Max(0, Math.Min(100, percent));
+                Guid ctx = Guid.Empty;
+                epVol.SetMasterVolumeLevelScalar(clamped / 100f, ref ctx);
+                if (clamped > 0) epVol.SetMute(false, ref ctx);
+            }
+            catch { }
+            finally
+            {
+                if (epVol != null) Marshal.ReleaseComObject(epVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
         public static string GetDefaultDeviceId(EDataFlow flow)
         {
             IMMDeviceEnumerator en = CreateEnumerator();
@@ -764,9 +826,34 @@ namespace MultiHeadphone
             return null;
         }
 
-        /// <summary>(Admin) Renames primary VB-Cable render endpoint to "MultiHeadphone" and hides extra 16ch endpoint.</summary>
+        /// <summary>(Admin) Renames primary VB-Cable render endpoint to "MultiHeadphone", hides extra 16ch & capture endpoints, and restores real mic.</summary>
         public static int SetupVirtualSpeakerName()
         {
+            // Restore real microphone if Windows switched default Capture to VB-Cable, and hide VB-Cable capture endpoint
+            try
+            {
+                List<AudioDeviceInfo> caps = ListDevices(EDataFlow.Capture);
+                string defCap = GetDefaultDeviceId(EDataFlow.Capture);
+                bool defIsVb = false;
+                string realMicId = null;
+                foreach (AudioDeviceInfo c in caps)
+                {
+                    if (c.IsVirtualCable)
+                    {
+                        if (string.Equals(c.Id, defCap, StringComparison.OrdinalIgnoreCase)) defIsVb = true;
+                    }
+                    else if (realMicId == null)
+                    {
+                        realMicId = c.Id;
+                    }
+                }
+                if (defIsVb && !string.IsNullOrEmpty(realMicId))
+                    SetDefaultRenderDevice(realMicId);
+                foreach (AudioDeviceInfo c in caps)
+                    if (c.IsVirtualCable) { try { SetEndpointVisibility(c.Id, false); } catch { } }
+            }
+            catch { }
+
             List<AudioDeviceInfo> list = ListDevices(EDataFlow.Render);
             AudioDeviceInfo primary = null;
             foreach (AudioDeviceInfo d in list)

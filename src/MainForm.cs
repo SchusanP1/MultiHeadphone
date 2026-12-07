@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace MultiHeadphone
 {
@@ -22,6 +23,8 @@ namespace MultiHeadphone
         const int Pad = 18;
         const int InnerW = 436;
         const int MaxSlots = 4;
+        const string StartupRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string StartupRunName = "MultiHeadphone";
 
         readonly AudioEngine engine = new AudioEngine();
         readonly List<AudioDeviceInfo> renderDevices = new List<AudioDeviceInfo>();
@@ -35,6 +38,9 @@ namespace MultiHeadphone
         ComboBox sourceCombo;
         CheckBox showAllChk;
         ActionButton refreshBtn;
+        Label mixerLbl;
+        ComboBox mixerCombo;
+        CheckBox boostChk;
 
         Panel dropdownsPanel;
         ActionButton addDeviceBtn;
@@ -45,6 +51,7 @@ namespace MultiHeadphone
         ActionButton shareBtn;
 
         Panel cardsPanel;
+        CheckBox launchAtStartupChk;
         Label statusDot;
         Label statusText;
         Label versionLbl;
@@ -277,12 +284,47 @@ namespace MultiHeadphone
             refreshBtn.Bounds = new Rectangle(Pad + InnerW - 34, 37, 34, 28);
             refreshBtn.Click += delegate { RefreshDeviceLists(); };
 
+            // VOLUME MIXER row
+            mixerLbl = new Label();
+            mixerLbl.Text = "Volume Mixer";
+            mixerLbl.AutoSize = true;
+            mixerLbl.ForeColor = Theme.Text;
+            mixerLbl.BackColor = Theme.Bg;
+            mixerLbl.Font = Theme.Font(8.75f, FontStyle.Bold);
+            mixerLbl.Location = new Point(Pad, 79);
+
+            mixerCombo = MakeDarkCombo(Pad + 102, 74, InnerW - 224);
+            mixerCombo.Items.AddRange(new object[]
+            {
+                "Normal",
+                "Music (Bass & Vocal)",
+                "Movie (Cinema)"
+            });
+            mixerCombo.SelectedIndex = 0;
+            mixerCombo.SelectedIndexChanged += delegate
+            {
+                engine.SoundPresetIndex = Math.Max(0, mixerCombo.SelectedIndex);
+                if (!suppressEvents) SaveSettings();
+            };
+
+            boostChk = new CheckBox();
+            boostChk.Text = "Volume Booster";
+            boostChk.AutoSize = true;
+            boostChk.ForeColor = Theme.Text;
+            boostChk.BackColor = Theme.Bg;
+            boostChk.Location = new Point(Pad + InnerW - 114, 78);
+            boostChk.CheckedChanged += delegate
+            {
+                engine.VolumeBoosterEnabled = boostChk.Checked;
+                if (!suppressEvents) SaveSettings();
+            };
+
             // OUTPUT DEVICES header
-            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 82);
+            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 112);
 
             dropdownsPanel = new Panel();
             dropdownsPanel.BackColor = Theme.Bg;
-            dropdownsPanel.Location = new Point(Pad, 106);
+            dropdownsPanel.Location = new Point(Pad, 136);
             dropdownsPanel.Width = InnerW;
 
             addDeviceBtn = new ActionButton();
@@ -300,18 +342,23 @@ namespace MultiHeadphone
                 if (slots.Count < MaxSlots)
                 {
                     AudioDeviceInfo pick = PickUnusedDevice();
-                    if (pick == null)
-                    {
-                        SetStatus(Theme.Warn, "All connected audio devices are already added.");
-                        return;
-                    }
                     OutputSlotConfig s = new OutputSlotConfig();
-                    s.DeviceId = pick.Id;
-                    s.DeviceName = pick.Name;
-                    s.IsBluetooth = pick.IsBluetooth;
+                    if (pick != null)
+                    {
+                        s.DeviceId = pick.Id;
+                        s.DeviceName = pick.Name;
+                        s.IsBluetooth = pick.IsBluetooth;
+                    }
+                    else
+                    {
+                        s.DeviceId = null;
+                        s.DeviceName = "(No other device connected)";
+                    }
                     slots.Add(s);
                     RebuildOutputControls();
                     SaveSettings();
+                    if (pick == null)
+                        SetStatus(Theme.Warn, "Added slot — connect another audio device and click Refresh.");
                     if (engine.IsSharing) RestartSharing();
                     else if (engine.IsTesting) engine.StartSyncTest(slots);
                 }
@@ -367,6 +414,17 @@ namespace MultiHeadphone
             cardsPanel.BackColor = Theme.Bg;
             cardsPanel.Width = InnerW;
 
+            launchAtStartupChk = new CheckBox();
+            launchAtStartupChk.Text = "Launch at Windows startup";
+            launchAtStartupChk.AutoSize = true;
+            launchAtStartupChk.ForeColor = Theme.Text;
+            launchAtStartupChk.BackColor = Theme.Bg;
+            launchAtStartupChk.Checked = IsStartupEnabled();
+            launchAtStartupChk.CheckedChanged += delegate
+            {
+                if (!suppressEvents) SetStartupEnabled(launchAtStartupChk.Checked);
+            };
+
             // Bottom status bar + Quit button in bottom-right corner
             statusDot = new Label();
             statusDot.Text = "\u25CF";
@@ -405,8 +463,9 @@ namespace MultiHeadphone
             Controls.AddRange(new Control[]
             {
                 btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
+                mixerLbl, mixerCombo, boostChk,
                 outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
-                testBtn, syncBtn, shareBtn, cardsPanel,
+                testBtn, syncBtn, shareBtn, cardsPanel, launchAtStartupChk,
                 statusDot, statusText, versionLbl, quitBtn
             });
         }
@@ -526,8 +585,12 @@ namespace MultiHeadphone
             btNoticeLbl.BackColor = Theme.WarnBg;
             srcHdrLbl.ForeColor = Theme.Muted; srcHdrLbl.BackColor = Theme.Bg;
             outHdrLbl.ForeColor = Theme.Muted; outHdrLbl.BackColor = Theme.Bg;
+            mixerLbl.ForeColor = Theme.Text; mixerLbl.BackColor = Theme.Bg;
+            mixerCombo.BackColor = Theme.WindowBg; mixerCombo.ForeColor = Theme.Text;
+            boostChk.ForeColor = Theme.Text; boostChk.BackColor = Theme.Bg;
             showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Bg;
             linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Bg;
+            launchAtStartupChk.ForeColor = Theme.Text; launchAtStartupChk.BackColor = Theme.Bg;
             sourceCombo.BackColor = Theme.WindowBg; sourceCombo.ForeColor = Theme.Text;
             dropdownsPanel.BackColor = Theme.Bg;
             cardsPanel.BackColor = Theme.Bg;
@@ -705,8 +768,11 @@ namespace MultiHeadphone
             showAllChk.Location = new Point(Pad + InnerW - 76, 12 + topOffset);
             sourceCombo.Location = new Point(Pad, 38 + topOffset);
             refreshBtn.Location = new Point(Pad + InnerW - 34, 37 + topOffset);
-            outHdrLbl.Location = new Point(Pad, 82 + topOffset);
-            dropdownsPanel.Location = new Point(Pad, 106 + topOffset);
+            mixerLbl.Location = new Point(Pad, 79 + topOffset);
+            mixerCombo.Location = new Point(Pad + 102, 74 + topOffset);
+            boostChk.Location = new Point(Pad + InnerW - 114, 78 + topOffset);
+            outHdrLbl.Location = new Point(Pad, 112 + topOffset);
+            dropdownsPanel.Location = new Point(Pad, 136 + topOffset);
 
             // 1. Output device dropdowns (each dropdown only shows its own device + unused devices)
             dropdownsPanel.SuspendLayout();
@@ -784,7 +850,7 @@ namespace MultiHeadphone
             // Position buttons below dropdowns
             int y = dropdownsPanel.Bottom + 4;
             addDeviceBtn.Location = new Point(Pad, y);
-            addDeviceBtn.Enabled = (slots.Count < MaxSlots) && (PickUnusedDevice() != null);
+            addDeviceBtn.Enabled = (slots.Count < MaxSlots);
             linkVolumesChk.Location = new Point(Pad + InnerW - 102, y + 4);
 
             y += 40;
@@ -938,8 +1004,9 @@ namespace MultiHeadphone
             cardsPanel.Height = cy;
             cardsPanel.ResumeLayout();
 
-            // Position footer and resize window height neatly
-            int footY = cardsPanel.Bottom + 10;
+            // Position startup option, footer and resize window height neatly
+            launchAtStartupChk.Location = new Point(Pad, cardsPanel.Bottom + 4);
+            int footY = launchAtStartupChk.Bottom + 8;
             statusDot.Location = new Point(Pad, footY + 2);
             statusText.Bounds = new Rectangle(Pad + 18, footY + 2, InnerW - 134, 20);
             versionLbl.Location = new Point(Pad + InnerW - 106, footY + 4);
@@ -1192,6 +1259,15 @@ namespace MultiHeadphone
                         string v = line.Substring(eq + 1).Trim();
                         if (k == "LinkVolumes") linkVolumesChk.Checked = (v == "1");
                         else if (k == "ShowAll") showAllChk.Checked = (v == "1");
+                        else if (k == "VolumeMixer")
+                        {
+                            int vm;
+                            if (int.TryParse(v, out vm) && vm >= 0 && vm < mixerCombo.Items.Count)
+                            {
+                                mixerCombo.SelectedIndex = vm;
+                                engine.SoundPresetIndex = vm;
+                            }
+                        }
                         else if (k == "SlotCount")
                         {
                             int c;
@@ -1234,6 +1310,40 @@ namespace MultiHeadphone
             suppressEvents = false;
         }
 
+        static bool IsStartupEnabled()
+        {
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(StartupRunKey, false))
+                {
+                    if (rk == null) return false;
+                    object val = rk.GetValue(StartupRunName);
+                    return val != null && !string.IsNullOrEmpty(val.ToString());
+                }
+            }
+            catch { return false; }
+        }
+
+        void SetStartupEnabled(bool enable)
+        {
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.CreateSubKey(StartupRunKey))
+                {
+                    if (rk == null) return;
+                    if (enable)
+                        rk.SetValue(StartupRunName, "\"" + Application.ExecutablePath + "\" --minimized");
+                    else
+                        rk.DeleteValue(StartupRunName, false);
+                }
+                SetStatus(Theme.Good, enable ? "Will launch at Windows startup" : "Removed from Windows startup");
+            }
+            catch (Exception ex)
+            {
+                SetStatus(Theme.Warn, "Startup setting error: " + ex.Message);
+            }
+        }
+
         void WriteSettingsToDisk()
         {
             try
@@ -1243,6 +1353,7 @@ namespace MultiHeadphone
                 sb.AppendLine("# MultiHeadphone settings");
                 sb.AppendLine("LinkVolumes=" + (linkVolumesChk.Checked ? "1" : "0"));
                 sb.AppendLine("ShowAll=" + (showAllChk.Checked ? "1" : "0"));
+                sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
                 sb.AppendLine("SlotCount=" + slots.Count);
                 for (int i = 0; i < slots.Count; i++)
                 {

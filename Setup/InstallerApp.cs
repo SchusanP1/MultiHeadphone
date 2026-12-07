@@ -147,7 +147,9 @@ namespace MultiHeadphoneSetup
                             {
                                 if (props == null) continue;
                                 string iface = props.GetValue("{b3f8fa53-0004-438e-9003-51a46e139bfc},6") as string;
-                                if (iface != null && iface.IndexOf("VB-Audio Virtual Cable", StringComparison.OrdinalIgnoreCase) >= 0)
+                                string desc = props.GetValue("{a45c254e-df1c-4efd-8020-67d146a850e0},2") as string;
+                                if ((iface != null && iface.IndexOf("VB-Audio Virtual Cable", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                    (desc != null && desc.IndexOf("MultiHeadphone", StringComparison.OrdinalIgnoreCase) >= 0))
                                     return true;
                             }
                         }
@@ -251,7 +253,7 @@ namespace MultiHeadphoneSetup
                         installedDriverNow = true;
                         for (int i = 0; i < 12 && !IsVbCableInstalled(); i++) Thread.Sleep(700);
                     }
-                    if (IsVbCableInstalled())
+                    if (installedDriverNow && IsVbCableInstalled())
                     {
                         SetStep(95, "Naming virtual speaker \"MultiHeadphone\"...");
                         ProcessStartInfo psi2 = new ProcessStartInfo(appExe, "--setup-virtual");
@@ -263,18 +265,18 @@ namespace MultiHeadphoneSetup
                 }
 
                 SetStep(100, "Installation complete!");
-                RefreshState();
-                btnInstall.Enabled = true;
-                btnClose.Enabled = true;
-
-                string msg = "MultiHeadphone is installed!\n\n- Search \"MultiHeadphone\" in the Start Menu to open it.";
-                if (chkVirtual.Checked) msg += "\n- Pick \"MultiHeadphone\" in your Windows taskbar speaker menu (Win + Ctrl + V) to stream.";
+                bool isUpdate = btnInstall.Text == "Update";
+                string msg = isUpdate
+                    ? "MultiHeadphone has been updated!\n\nLaunch MultiHeadphone now?"
+                    : "MultiHeadphone is installed!\n\n- Search \"MultiHeadphone\" in the Start Menu to open it.";
+                if (!isUpdate && chkVirtual.Checked) msg += "\n- Pick \"MultiHeadphone\" in your Windows taskbar speaker menu (Win + Ctrl + V) to stream.";
                 if (installedDriverNow) msg += "\n\nRestart your PC once if \"MultiHeadphone\" does not appear in the speaker list yet.";
-                msg += "\n\nLaunch MultiHeadphone now?";
+                if (!isUpdate) msg += "\n\nLaunch MultiHeadphone now?";
                 if (MessageBox.Show(this, msg, "MultiHeadphone Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                 {
                     Process.Start(appExe);
                 }
+                Close();
             }
             catch (Exception ex)
             {

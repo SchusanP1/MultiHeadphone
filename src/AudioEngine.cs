@@ -17,6 +17,90 @@ namespace MultiHeadphone
         Right = 3
     }
 
+    internal enum SoundPreset
+    {
+        Normal = 0,
+        Music = 1,
+        Movie = 2
+    }
+
+    /// <summary>Double-precision stereo biquad filter (RBJ Audio EQ Cookbook) with zero per-sample allocations.</summary>
+    internal sealed class StereoBiquad
+    {
+        double b0 = 1.0, b1, b2, a1, a2;
+        double lx1, lx2, ly1, ly2;
+        double rx1, rx2, ry1, ry2;
+
+        public void Reset()
+        {
+            lx1 = lx2 = ly1 = ly2 = 0.0;
+            rx1 = rx2 = ry1 = ry2 = 0.0;
+        }
+
+        public void SetLowShelf(int sampleRate, double freq, double gainDb, double slope)
+        {
+            double A = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * freq / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / 2.0 * Math.Sqrt((A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0);
+            double twoSqrtAAlpha = 2.0 * Math.Sqrt(A) * alpha;
+
+            double a0 = (A + 1.0) + (A - 1.0) * cosW0 + twoSqrtAAlpha;
+            b0 = (A * ((A + 1.0) - (A - 1.0) * cosW0 + twoSqrtAAlpha)) / a0;
+            b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cosW0)) / a0;
+            b2 = (A * ((A + 1.0) - (A - 1.0) * cosW0 - twoSqrtAAlpha)) / a0;
+            a1 = (-2.0 * ((A - 1.0) + (A + 1.0) * cosW0)) / a0;
+            a2 = ((A + 1.0) + (A - 1.0) * cosW0 - twoSqrtAAlpha) / a0;
+        }
+
+        public void SetHighShelf(int sampleRate, double freq, double gainDb, double slope)
+        {
+            double A = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * freq / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / 2.0 * Math.Sqrt((A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0);
+            double twoSqrtAAlpha = 2.0 * Math.Sqrt(A) * alpha;
+
+            double a0 = (A + 1.0) - (A - 1.0) * cosW0 + twoSqrtAAlpha;
+            b0 = (A * ((A + 1.0) + (A - 1.0) * cosW0 + twoSqrtAAlpha)) / a0;
+            b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cosW0)) / a0;
+            b2 = (A * ((A + 1.0) + (A - 1.0) * cosW0 - twoSqrtAAlpha)) / a0;
+            a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cosW0)) / a0;
+            a2 = ((A + 1.0) - (A - 1.0) * cosW0 - twoSqrtAAlpha) / a0;
+        }
+
+        public void SetPeaking(int sampleRate, double freq, double q, double gainDb)
+        {
+            double A = Math.Pow(10.0, gainDb / 40.0);
+            double w0 = 2.0 * Math.PI * freq / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * q);
+
+            double a0 = 1.0 + alpha / A;
+            b0 = (1.0 + alpha * A) / a0;
+            b1 = (-2.0 * cosW0) / a0;
+            b2 = (1.0 - alpha * A) / a0;
+            a1 = (-2.0 * cosW0) / a0;
+            a2 = (1.0 - alpha / A) / a0;
+        }
+
+        public void Process(ref float l, ref float r)
+        {
+            double dl = l;
+            double yl = b0 * dl + b1 * lx1 + b2 * lx2 - a1 * ly1 - a2 * ly2;
+            lx2 = lx1; lx1 = dl; ly2 = ly1; ly1 = yl;
+            l = (float)yl;
+
+            double dr = r;
+            double yr = b0 * dr + b1 * rx1 + b2 * rx2 - a1 * ry1 - a2 * ry2;
+            rx2 = rx1; rx1 = dr; ry2 = ry1; ry1 = yr;
+            r = (float)yr;
+        }
+    }
+
     internal sealed class OutputSlotConfig
     {
         public string DeviceId;
@@ -167,9 +251,13 @@ namespace MultiHeadphone
     {
         volatile bool running;
         volatile bool testing;
+        volatile float masterGain = 1.0f;
+        public volatile int SoundPresetIndex = (int)SoundPreset.Normal;
+        public volatile bool VolumeBoosterEnabled = false;
         bool timerBoosted;
         Thread sourceThread;
         Thread directControlThread;
+        Thread masterVolumeThread;
         readonly List<Thread> renderThreads = new List<Thread>();
         StereoRingBuffer ring;
         string activeCaptureDeviceId;
@@ -181,6 +269,13 @@ namespace MultiHeadphone
         internal StereoRingBuffer ActiveRing { get { return ring; } }
 
         public event Action<string> StatusError;
+        public event Action<int> MasterVolumeChanged;
+
+        public void SetMasterGainPercent(int percent)
+        {
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            masterGain = clamped / 100f;
+        }
 
         /// <summary>Starts all selected outputs in warm streaming mode fed by an external generator (used by AutoSync).</summary>
         internal void StartExternalFeed(List<OutputSlotConfig> outputs, int sampleRate)
@@ -263,6 +358,10 @@ namespace MultiHeadphone
                         renderThreads.Add(t);
                         t.Start();
                     }
+                    masterVolumeThread = new Thread(new ThreadStart(delegate { MasterVolumeLoop(null); }));
+                    masterVolumeThread.IsBackground = true;
+                    masterVolumeThread.SetApartmentState(ApartmentState.MTA);
+                    masterVolumeThread.Start();
                     return;
                 }
 
@@ -312,6 +411,15 @@ namespace MultiHeadphone
                     t.SetApartmentState(ApartmentState.MTA);
                     renderThreads.Add(t);
                     t.Start();
+                }
+
+                if (directControlThread == null)
+                {
+                    string monId = (flowCopy == EDataFlow.Render) ? idCopy : null;
+                    masterVolumeThread = new Thread(new ThreadStart(delegate { MasterVolumeLoop(monId); }));
+                    masterVolumeThread.IsBackground = true;
+                    masterVolumeThread.SetApartmentState(ApartmentState.MTA);
+                    masterVolumeThread.Start();
                 }
             }
         }
@@ -372,6 +480,12 @@ namespace MultiHeadphone
                     try { directControlThread.Join(800); } catch { }
                     directControlThread = null;
                 }
+                if (masterVolumeThread != null)
+                {
+                    try { masterVolumeThread.Join(800); } catch { }
+                    masterVolumeThread = null;
+                }
+                masterGain = 1.0f;
                 foreach (Thread t in renderThreads)
                 {
                     try { t.Join(800); } catch { }
@@ -412,6 +526,66 @@ namespace MultiHeadphone
                 if (client != null) Marshal.ReleaseComObject(client);
                 if (dev != null) Marshal.ReleaseComObject(dev);
                 Marshal.ReleaseComObject(en);
+            }
+        }
+
+        void MasterVolumeLoop(string fixedDeviceId)
+        {
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IAudioEndpointVolume epVol = null;
+            string boundId = null;
+            int lastPct = -1;
+
+            try
+            {
+                en = AudioDevices.CreateEnumerator();
+                while (running && !testing)
+                {
+                    string targetId = fixedDeviceId;
+                    if (string.IsNullOrEmpty(targetId))
+                        targetId = AudioDevices.GetDefaultDeviceId(EDataFlow.Render);
+
+                    if (!string.Equals(targetId, boundId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (epVol != null) { Marshal.ReleaseComObject(epVol); epVol = null; }
+                        if (dev != null) { Marshal.ReleaseComObject(dev); dev = null; }
+                        boundId = targetId;
+                        if (!string.IsNullOrEmpty(boundId) && en.GetDevice(boundId, out dev) == 0 && dev != null)
+                        {
+                            Guid iid = AudioGuids.IID_IAudioEndpointVolume;
+                            object obj;
+                            if (dev.Activate(ref iid, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj) == 0 && obj != null)
+                                epVol = (IAudioEndpointVolume)obj;
+                        }
+                    }
+
+                    if (epVol != null)
+                    {
+                        bool muted = false;
+                        float level = 1.0f;
+                        epVol.GetMute(out muted);
+                        epVol.GetMasterVolumeLevelScalar(out level);
+                        float g = muted ? 0f : Math.Max(0f, Math.Min(1f, level));
+                        masterGain = g;
+                        int pct = (int)Math.Round(g * 100.0);
+                        if (pct != lastPct)
+                        {
+                            lastPct = pct;
+                            Action<int> h = MasterVolumeChanged;
+                            if (h != null) h(pct);
+                        }
+                    }
+                    Thread.Sleep(30);
+                }
+            }
+            catch { }
+            finally
+            {
+                masterGain = 1.0f;
+                if (epVol != null) Marshal.ReleaseComObject(epVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
             }
         }
 
@@ -860,13 +1034,25 @@ namespace MultiHeadphone
                 if (hr != 0) return;
 
                 double rateRatio = (double)rb.SampleRate / outRate;
-                // Fixed tight deterministic base delay (25ms) shared identically by ALL outputs:
-                // cuts headphone delay by 20ms while keeping exact millisecond alignment across restarts.
-                double baseDelayFrames = rb.SampleRate * 0.045;
+                // Fixed tight deterministic base delay (65ms) shared identically by ALL outputs:
+                // prevents WASAPI buffer clamping on 40-50ms devices so all outputs lock to the exact same clock.
+                double baseDelayFrames = rb.SampleRate * 0.065;
                 bool locked = false;
                 double readPos = 0;
                 double avgDrift = 0;
                 int lastLatencyMs = slot.LatencyMs;
+                int lastPreset = -1;
+                bool lastBoost = false;
+                StereoBiquad eqSub = new StereoBiquad();
+                StereoBiquad eqMud = new StereoBiquad();
+                StereoBiquad eqMid = new StereoBiquad();
+                StereoBiquad eqHigh = new StereoBiquad();
+                StereoBiquad eqBoostLow = new StereoBiquad();
+                StereoBiquad eqBoostHigh = new StereoBiquad();
+                float presetPreGain = 1.0f;
+                float stereoWidth = 1.0f;
+                bool useEq = false;
+                bool useBoost = false;
                 byte[] outBytes = new byte[bufferFrameCount * wf.BlockAlign];
 
                 while (running)
@@ -919,7 +1105,8 @@ namespace MultiHeadphone
                     }
 
                     double drift = targetStartPos - readPos;
-                    avgDrift = avgDrift * 0.90 + drift * 0.10;
+                    double alpha = slot.IsBluetooth ? 0.04 : 0.10;
+                    avgDrift = avgDrift * (1.0 - alpha) + drift * alpha;
                     double step = rateRatio;
 
                     if (Math.Abs(drift) > rb.SampleRate * 0.100)
@@ -927,7 +1114,7 @@ namespace MultiHeadphone
                         readPos = targetStartPos;
                         avgDrift = 0;
                     }
-                    else if (Math.Abs(avgDrift) > 24.0)
+                    else if (Math.Abs(avgDrift) > (slot.IsBluetooth ? 48.0 : 24.0))
                     {
                         double adj = Math.Max(-0.005, Math.Min(0.005, avgDrift / (rb.SampleRate * 0.6)));
                         step = rateRatio * (1.0 + adj);
@@ -944,6 +1131,63 @@ namespace MultiHeadphone
                         if (outBytes.Length < needBytes) outBytes = new byte[needBytes];
 
                         float gain = slot.MutedForSync ? 0f : Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f));
+                        if (!testing) gain *= masterGain;
+
+                        int curPreset = testing ? (int)SoundPreset.Normal : SoundPresetIndex;
+                        bool curBoost = !testing && VolumeBoosterEnabled;
+                        if (curPreset != lastPreset || curBoost != lastBoost)
+                        {
+                            lastPreset = curPreset;
+                            lastBoost = curBoost;
+                            eqSub.Reset();
+                            eqMud.Reset();
+                            eqMid.Reset();
+                            eqHigh.Reset();
+                            eqBoostLow.Reset();
+                            eqBoostHigh.Reset();
+
+                            if (curPreset == (int)SoundPreset.Music)
+                            {
+                                // Apple-style full-spectrum musical curve: warm low-end, natural mids, silky open highs
+                                eqSub.SetLowShelf(outRate, 110.0, 2.5, 0.65);
+                                eqMud.SetPeaking(outRate, 1800.0, 0.5, 0.8);
+                                eqMid.SetPeaking(outRate, 4500.0, 0.6, 1.0);
+                                eqHigh.SetHighShelf(outRate, 6500.0, 2.8, 0.65);
+                                presetPreGain = 0.88f;
+                                stereoWidth = 1.12f;
+                                useEq = true;
+                                useBoost = true;
+                            }
+                            else if (curPreset == (int)SoundPreset.Movie)
+                            {
+                                // Clean Cinema: deep bass, clear dialogue, crisp detail with headroom
+                                eqSub.SetLowShelf(outRate, 80.0, 3.5, 0.707);
+                                eqMud.SetPeaking(outRate, 260.0, 0.9, -1.2);
+                                eqMid.SetPeaking(outRate, 2500.0, 0.8, 2.5);
+                                eqHigh.SetHighShelf(outRate, 9500.0, 1.5, 0.707);
+                                presetPreGain = 0.90f;
+                                stereoWidth = 1.12f;
+                                useEq = true;
+                                useBoost = true;
+                            }
+                            else
+                            {
+                                presetPreGain = 1.0f;
+                                stereoWidth = 1.0f;
+                                useEq = false;
+                                useBoost = false;
+                            }
+
+                            if (curBoost)
+                            {
+                                // Clean Volume Booster: crisp +4dB loudness boost with gentle high-threshold soft-clip
+                                eqBoostLow.SetLowShelf(outRate, 95.0, 1.5, 0.707);
+                                eqBoostHigh.SetHighShelf(outRate, 10000.0, 1.5, 0.707);
+                                presetPreGain *= 1.55f;
+                                useBoost = true;
+                            }
+                        }
+
                         ChannelMode mode = slot.ChannelMode;
                         int offset = 0;
 
@@ -973,8 +1217,41 @@ namespace MultiHeadphone
                                     break;
                             }
 
-                            oL *= gain;
-                            oR *= gain;
+                            if (useEq)
+                            {
+                                eqSub.Process(ref oL, ref oR);
+                                eqMud.Process(ref oL, ref oR);
+                                eqMid.Process(ref oL, ref oR);
+                                eqHigh.Process(ref oL, ref oR);
+                                if (mode == ChannelMode.Stereo && stereoWidth != 1.0f)
+                                {
+                                    float mid = 0.5f * (oL + oR);
+                                    float side = 0.5f * (oL - oR) * stereoWidth;
+                                    oL = mid + side;
+                                    oR = mid - side;
+                                }
+                            }
+                            if (curBoost)
+                            {
+                                eqBoostLow.Process(ref oL, ref oR);
+                                eqBoostHigh.Process(ref oL, ref oR);
+                            }
+                            if (useBoost)
+                            {
+                                oL = SoftLimit(oL * presetPreGain);
+                                oR = SoftLimit(oR * presetPreGain);
+                            }
+
+                            if (testing && slot.MutedForSync)
+                            {
+                                float d = ((i & 1) == 0) ? 1e-5f : -1e-5f;
+                                oL = d; oR = d;
+                            }
+                            else
+                            {
+                                oL *= gain;
+                                oR *= gain;
+                            }
                             if (oL > 1f) oL = 1f; else if (oL < -1f) oL = -1f;
                             if (oR > 1f) oR = 1f; else if (oR < -1f) oR = -1f;
 
@@ -1005,6 +1282,15 @@ namespace MultiHeadphone
                 if (en != null) Marshal.ReleaseComObject(en);
                 NativeAudioTiming.LeaveProAudio(mmcss);
             }
+        }
+
+        static float SoftLimit(float x)
+        {
+            float ax = x < 0f ? -x : x;
+            if (ax <= 0.92f) return x;
+            float excess = ax - 0.92f;
+            float limited = 0.92f + 0.075f * (excess / (0.08f + excess));
+            return x < 0f ? -limited : limited;
         }
 
         static void DecodeToStereoFloat(byte[] raw, int frames, int channels, int bytesPerSample, bool isFloat, float[] dstL, float[] dstR)

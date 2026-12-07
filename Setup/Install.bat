@@ -32,7 +32,7 @@ function Is-VbCableInstalled {
     foreach ($k in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render' -ErrorAction SilentlyContinue) {
         $s = (Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue).DeviceState
         $p = Get-ItemProperty (Join-Path $k.PSPath 'Properties') -ErrorAction SilentlyContinue
-        if ($s -eq 1 -and $p.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -like '*VB-Audio Virtual Cable*') { return $true }
+        if ($s -eq 1 -and ($p.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -like '*VB-Audio Virtual Cable*' -or $p.'{a45c254e-df1c-438e-9003-51a46e139bfc},2' -like '*MultiHeadphone*')) { return $true }
     }
     return $false
 }
@@ -165,6 +165,7 @@ $btnInstall.Add_Click({
         Set-Step 48 'Installing MultiHeadphone...'
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Copy-Item -Path $SourceExe -Destination $AppExe -Force
+        try { Unblock-File -Path $AppExe -ErrorAction SilentlyContinue } catch {}
 
         Set-Step 62 'Creating Start Menu & Desktop shortcuts...'
         $shell = New-Object -ComObject WScript.Shell
@@ -227,23 +228,22 @@ $btnInstall.Add_Click({
                 $installedDriverNow = $true
                 for ($i = 0; $i -lt 12 -and -not (Is-VbCableInstalled); $i++) { Start-Sleep -Milliseconds 800 }
             }
-            if (Is-VbCableInstalled) {
+            if ($installedDriverNow -and (Is-VbCableInstalled)) {
                 Set-Step 94 'Naming virtual speaker "MultiHeadphone"...'
                 Start-Process -FilePath $AppExe -ArgumentList '--setup-virtual' -Verb RunAs -Wait -WindowStyle Hidden
             }
         }
 
         Set-Step 100 'Installation complete.'
-        Refresh-State
-        $btnInstall.Enabled = $true
-        $btnClose.Enabled = $true
-        $msg = "MultiHeadphone is installed!`n`n- Open it by searching `"MultiHeadphone`" in the Start Menu."
-        if ($chkVirtual.Checked) { $msg += "`n- Pick `"MultiHeadphone`" in your Windows taskbar speaker menu to stream." }
+        $isUpdate = ($btnInstall.Text -eq 'Update')
+        $msg = if ($isUpdate) { "MultiHeadphone has been updated!`n`nLaunch MultiHeadphone now?" } else { "MultiHeadphone is installed!`n`n- Open it by searching `"MultiHeadphone`" in the Start Menu." }
+        if (-not $isUpdate -and $chkVirtual.Checked) { $msg += "`n- Pick `"MultiHeadphone`" in your Windows taskbar speaker menu to stream." }
         if ($installedDriverNow) { $msg += "`n`nRestart your PC once if `"MultiHeadphone`" does not appear in the speaker list yet." }
-        $msg += "`n`nLaunch MultiHeadphone now?"
+        if (-not $isUpdate) { $msg += "`n`nLaunch MultiHeadphone now?" }
         $res = [System.Windows.Forms.MessageBox]::Show($form, $msg, 'MultiHeadphone Setup',
             [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
         if ($res -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process $AppExe }
+        $form.Close()
     } catch {
         Set-Step 0 ("Error: " + $_.Exception.Message)
         Refresh-State
