@@ -24,6 +24,17 @@ namespace MultiHeadphone
         Movie = 2
     }
 
+    internal enum SlotToneMode
+    {
+        Normal = 0,
+        Bass = 1,
+        Treble = 2,
+        Vocal = 3,
+        Club = 4,
+        Warm = 5,
+        Cinema = 6
+    }
+
     /// <summary>Double-precision stereo biquad filter (RBJ Audio EQ Cookbook) with zero per-sample allocations.</summary>
     internal sealed class StereoBiquad
     {
@@ -87,6 +98,21 @@ namespace MultiHeadphone
             a2 = (1.0 - alpha / A) / a0;
         }
 
+        public void SetHighPass(int sampleRate, double freq, double q)
+        {
+            double w0 = 2.0 * Math.PI * freq / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * q);
+
+            double a0 = 1.0 + alpha;
+            b0 = ((1.0 + cosW0) * 0.5) / a0;
+            b1 = (-(1.0 + cosW0)) / a0;
+            b2 = b0;
+            a1 = (-2.0 * cosW0) / a0;
+            a2 = (1.0 - alpha) / a0;
+        }
+
         public void Process(ref float l, ref float r)
         {
             double dl = l;
@@ -105,16 +131,33 @@ namespace MultiHeadphone
     {
         public string DeviceId;
         public string DeviceName;
+        public string PreferredDeviceId;
+        public string PreferredDeviceName;
         public bool IsBluetooth;
         public volatile int VolumePercent = 100; // 0..100
         public volatile int LatencyMs = 0;       // 0..2000
         public volatile int Channel = (int)ChannelMode.Stereo;
+        public volatile int Tone = (int)SlotToneMode.Normal;
         public volatile bool MutedForSync = false;
+
+        // Live background sync chirp injection (played post-EQ without muting music)
+        public float[] LiveChirp;
+        public int LiveChirpRate = 48000;
+        public volatile bool LiveChirpActive = false;
+        public double LiveChirpPos = 0;
+        public long LiveChirpEmitTick = 0;
+        public double LiveChirpEmitPaddingSec = 0;
 
         public ChannelMode ChannelMode
         {
             get { return (ChannelMode)Channel; }
             set { Channel = (int)value; }
+        }
+
+        public SlotToneMode ToneMode
+        {
+            get { return (SlotToneMode)Tone; }
+            set { Tone = (int)value; }
         }
     }
 
@@ -265,6 +308,14 @@ namespace MultiHeadphone
 
         public bool IsSharing { get { return running && !testing; } }
         public bool IsTesting { get { return running && testing; } }
+        public bool IsAudioActive
+        {
+            get
+            {
+                StereoRingBuffer rb = ring;
+                return running && !testing && rb != null && rb.SecondsSinceLastWrite < 0.25;
+            }
+        }
         public string ActiveCaptureDeviceId { get { return activeCaptureDeviceId; } }
         internal StereoRingBuffer ActiveRing { get { return ring; } }
 
@@ -1042,6 +1093,7 @@ namespace MultiHeadphone
                 double avgDrift = 0;
                 int lastLatencyMs = slot.LatencyMs;
                 int lastPreset = -1;
+                int lastTone = -1;
                 bool lastBoost = false;
                 StereoBiquad eqSub = new StereoBiquad();
                 StereoBiquad eqMud = new StereoBiquad();
@@ -1049,10 +1101,17 @@ namespace MultiHeadphone
                 StereoBiquad eqHigh = new StereoBiquad();
                 StereoBiquad eqBoostLow = new StereoBiquad();
                 StereoBiquad eqBoostHigh = new StereoBiquad();
+                StereoBiquad toneLow = new StereoBiquad();
+                StereoBiquad toneMid = new StereoBiquad();
+                StereoBiquad toneHigh = new StereoBiquad();
+                StereoBiquad toneAir = new StereoBiquad();
                 float presetPreGain = 1.0f;
+                float tonePreGain = 1.0f;
                 float stereoWidth = 1.0f;
                 bool useEq = false;
+                bool useTone = false;
                 bool useBoost = false;
+                double boostEnv = 0.0;
                 byte[] outBytes = new byte[bufferFrameCount * wf.BlockAlign];
 
                 while (running)
@@ -1180,12 +1239,93 @@ namespace MultiHeadphone
 
                             if (curBoost)
                             {
-                                // Clean Volume Booster: crisp +4dB loudness boost with gentle high-threshold soft-clip
-                                eqBoostLow.SetLowShelf(outRate, 95.0, 1.5, 0.707);
-                                eqBoostHigh.SetHighShelf(outRate, 10000.0, 1.5, 0.707);
-                                presetPreGain *= 1.55f;
+                                // Clean dynamic Volume Booster (smooth AGC/limiter, no harsh clipping)
                                 useBoost = true;
                             }
+                        }
+
+                        int curTone = testing ? (int)SlotToneMode.Normal : slot.Tone;
+                        if (curTone != lastTone)
+                        {
+                            lastTone = curTone;
+                            toneLow.Reset();
+                            toneMid.Reset();
+                            toneHigh.Reset();
+                            toneAir.Reset();
+                            if (curTone == (int)SlotToneMode.Bass)
+                            {
+                                // Marshall / MacBook style: sub-42Hz rumble guard so small speakers never crumble,
+                                // tight +3.8dB punch at 95Hz, clean 270Hz mud scoop, crisp 5.2kHz presence
+                                toneLow.SetHighPass(outRate, 42.0, 0.707);
+                                toneMid.SetPeaking(outRate, 95.0, 0.75, 3.8);
+                                toneHigh.SetPeaking(outRate, 270.0, 1.1, -2.0);
+                                toneAir.SetHighShelf(outRate, 5200.0, 1.8, 0.707);
+                                tonePreGain = 0.65f;
+                                useTone = true;
+                            }
+                            else if (curTone == (int)SlotToneMode.Treble)
+                            {
+                                // Crisp & Airy Treble: clean warmth, vocal presence, silky highs
+                                toneLow.SetLowShelf(outRate, 140.0, -2.0, 0.707);
+                                toneMid.SetPeaking(outRate, 3000.0, 0.75, 2.0);
+                                toneHigh.SetHighShelf(outRate, 8500.0, 2.8, 0.707);
+                                toneAir.SetPeaking(outRate, 12000.0, 0.9, 1.2);
+                                tonePreGain = 0.74f;
+                                useTone = true;
+                            }
+                            else if (curTone == (int)SlotToneMode.Vocal)
+                            {
+                                // Clear Dialogue / Vocal: tight low-end, forward voice clarity
+                                toneLow.SetLowShelf(outRate, 120.0, -2.5, 0.707);
+                                toneMid.SetPeaking(outRate, 250.0, 1.0, -1.5);
+                                toneHigh.SetPeaking(outRate, 2200.0, 0.75, 3.0);
+                                toneAir.SetHighShelf(outRate, 7500.0, 1.5, 0.707);
+                                tonePreGain = 0.72f;
+                                useTone = true;
+                            }
+                            else if (curTone == (int)SlotToneMode.Club)
+                            {
+                                // Club / Party: energetic V-shape punch & sparkle without clipping
+                                toneLow.SetHighPass(outRate, 42.0, 0.707);
+                                toneMid.SetPeaking(outRate, 95.0, 0.75, 4.0);
+                                toneHigh.SetPeaking(outRate, 450.0, 0.8, -1.8);
+                                toneAir.SetHighShelf(outRate, 8500.0, 2.8, 0.707);
+                                tonePreGain = 0.64f;
+                                useTone = true;
+                            }
+                            else if (curTone == (int)SlotToneMode.Warm)
+                            {
+                                // Warm / Acoustic: smooth analog fullness without harshness
+                                toneLow.SetLowShelf(outRate, 110.0, 2.5, 0.65);
+                                toneMid.SetPeaking(outRate, 850.0, 0.7, 1.2);
+                                toneHigh.SetPeaking(outRate, 3800.0, 0.8, -1.0);
+                                toneAir.SetHighShelf(outRate, 10000.0, 1.2, 0.707);
+                                tonePreGain = 0.76f;
+                                useTone = true;
+                            }
+                            else if (curTone == (int)SlotToneMode.Cinema)
+                            {
+                                // Movie / Cinema: deep sub-bass rumble + crisp dialogue
+                                toneLow.SetHighPass(outRate, 38.0, 0.707);
+                                toneMid.SetPeaking(outRate, 85.0, 0.75, 3.5);
+                                toneHigh.SetPeaking(outRate, 260.0, 0.9, -1.5);
+                                toneAir.SetPeaking(outRate, 2500.0, 0.8, 2.5);
+                                tonePreGain = 0.68f;
+                                useTone = true;
+                            }
+                            else
+                            {
+                                tonePreGain = 1.0f;
+                                useTone = false;
+                            }
+                        }
+
+                        float[] liveChirp = slot.LiveChirpActive ? slot.LiveChirp : null;
+                        double liveChirpStep = (liveChirp != null && outRate > 0) ? ((double)slot.LiveChirpRate / outRate) : 1.0;
+                        if (liveChirp != null && slot.LiveChirpPos == 0.0)
+                        {
+                            slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
+                            Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
                         }
 
                         ChannelMode mode = slot.ChannelMode;
@@ -1231,15 +1371,38 @@ namespace MultiHeadphone
                                     oR = mid - side;
                                 }
                             }
-                            if (curBoost)
+                            if (useTone)
                             {
-                                eqBoostLow.Process(ref oL, ref oR);
-                                eqBoostHigh.Process(ref oL, ref oR);
+                                toneLow.Process(ref oL, ref oR);
+                                toneMid.Process(ref oL, ref oR);
+                                toneHigh.Process(ref oL, ref oR);
+                                toneAir.Process(ref oL, ref oR);
+                                oL = SoftLimit(oL * tonePreGain);
+                                oR = SoftLimit(oR * tonePreGain);
                             }
                             if (useBoost)
                             {
-                                oL = SoftLimit(oL * presetPreGain);
-                                oR = SoftLimit(oR * presetPreGain);
+                                oL *= presetPreGain;
+                                oR *= presetPreGain;
+                                if (curBoost)
+                                {
+                                    // Smooth dynamic loudness booster (fast attack, musical release)
+                                    double peak = Math.Max(Math.Abs(oL), Math.Abs(oR));
+                                    if (peak > boostEnv)
+                                        boostEnv = boostEnv * 0.85 + peak * 0.15;
+                                    else
+                                        boostEnv = boostEnv * 0.9994 + peak * 0.0006;
+                                    double boostGain = 1.65;
+                                    if (boostEnv * boostGain > 0.92)
+                                        boostGain = 0.92 / Math.Max(0.01, boostEnv);
+                                    oL = SoftLimit((float)(oL * boostGain));
+                                    oR = SoftLimit((float)(oR * boostGain));
+                                }
+                                else
+                                {
+                                    oL = SoftLimit(oL);
+                                    oR = SoftLimit(oR);
+                                }
                             }
 
                             if (testing && slot.MutedForSync)
@@ -1251,6 +1414,22 @@ namespace MultiHeadphone
                             {
                                 oL *= gain;
                                 oR *= gain;
+                            }
+
+                            if (liveChirp != null && slot.LiveChirpActive)
+                            {
+                                int cIdx = (int)slot.LiveChirpPos;
+                                if (cIdx < liveChirp.Length)
+                                {
+                                    float cVal = liveChirp[cIdx] * 0.85f * Math.Max(0.45f, gain);
+                                    oL += cVal;
+                                    oR += cVal;
+                                    slot.LiveChirpPos += liveChirpStep;
+                                }
+                                else
+                                {
+                                    slot.LiveChirpActive = false;
+                                }
                             }
                             if (oL > 1f) oL = 1f; else if (oL < -1f) oL = -1f;
                             if (oR > 1f) oR = 1f; else if (oR < -1f) oR = -1f;

@@ -1,28 +1,22 @@
-# MultiHeadphone — Sync Audio, Mix Audio & Link Multiple Speakers on Windows (Low Latency / No Delay)
+# MultiHeadphone — Sync Audio, Mix Audio & Link Up to 4 Speakers on Windows (AutoSync, Bass/Treble EQ, Zero Delay)
 
-**MultiHeadphone** is a free, lightweight, open-source Windows 10/11 desktop app that lets you **link audio**, **mix audio**, and **sync audio** across **2 to 4 headphones or speakers at the same time** — wired, AUX, USB, Bluetooth, or virtual speakers — with **no delay / ultra-low latency**, **per-device Left / Right / Mono / Stereo routing**, and **1-click automatic acoustic audio sync**.
+**MultiHeadphone** is a free, lightweight, open-source Windows 10/11 audio router, splitter, and acoustic synchronizer that lets you **link audio**, **mix audio**, and **auto-sync audio** across **2 to 4 headphones or speakers simultaneously** — wired, AUX, USB DAC, Bluetooth, phone speakers, or virtual speakers — with **ultra-low latency**, **per-device Bass & Treble Equalizer**, **ultrasonic background AutoSync**, and **Left / Right / Mono / Stereo routing**.
 
-## Download (100% Offline — No Internet Needed After Download)
-
-| Download | Best For |
-|---|---|
-| **[MultiHeadphone-Setup.exe](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone-Setup.exe)** | **1-click automatic installer** — double-click to install MultiHeadphone + Start Menu + optional taskbar speaker (all bundled offline inside one `.exe`). |
-| **[MultiHeadphone-v1.0.0-Complete.zip](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone-v1.0.0-Complete.zip)** | **Complete offline pack** — includes `MultiHeadphone-Setup.exe`, portable `MultiHeadphone.exe`, `Setup/`, `Drivers/`, and the full C# `src/` source code. |
-| **[MultiHeadphone.exe](https://github.com/SchusanP1/MultiHeadphone/releases/latest/download/MultiHeadphone.exe)** | **Portable app** — run directly with zero installation. |
-
-> Or browse all downloads on the **[Releases page](https://github.com/SchusanP1/MultiHeadphone/releases/latest)**.
+> **Keywords:** Windows multi-output audio, dual headphones Windows 11, play audio on 2 Bluetooth speakers at once, sync Bluetooth speaker delay, acoustic AutoSync, ultrasonic audio sync, per-device bass treble equalizer, Marshall MacBook bass EQ, 4 speakers stereo Windows.
 
 ---
 
 ## Key Features
 
-- **Link Audio to 2–4 Devices at Once** — Play Windows audio simultaneously on laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or virtual speakers.
-- **1-Click Sync Audio (Automatic Latency Sync)** — Uses your PC's microphone and acoustic chirp cross-correlation to measure and eliminate delay between speakers automatically.
-- **No Delay / Low-Latency WASAPI Engine** — Built on native Windows WASAPI (`Pro Audio` MMCSS + 1 ms timer) for crisp, zero-crackle playback and manual millisecond fine-tuning.
+- **Link Audio to 2–4 Devices Simultaneously** — Stream Windows audio at the exact same time to up to 4 output devices (laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or mobile speakers).
+- **1-Click Acoustic AutoSync + Inaudible Background Auto-Sync** — Uses your PC's microphone and near-ultrasonic (`17.8–19.6 kHz`) chirp cross-correlation to measure and eliminate delay between speakers automatically. Keeps re-syncing quietly in the background every 10 minutes **without pausing or stopping your music** and without audible beeps.
+- **Per-Device Sound & Equalizer Profiles (7 Modes)** — Choose an independent EQ profile right below each speaker's name (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal (Clear Dialogue)**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can route deep punchy bass to one speaker and crisp treble to another.
+- **Distortion-Free Dynamic Volume Booster** — Smooth envelope-following loudness maximizer that boosts quiet and mid-level audio cleanly without clipping or crumbling.
+- **No Delay / Low-Latency WASAPI Engine** — Built on native Windows WASAPI (`Pro Audio` MMCSS + 1 ms multimedia timer) for crisp, zero-crackle playback and manual millisecond fine-tuning.
 - **Split Left / Right / Mono / Stereo per Speaker** — Turn two devices into a full 4-speaker stereo system (2 speakers for Left, 2 speakers for Right), or run Mono / Stereo independently on each output.
+- **Auto-Active on Boot & Past Device Recovery** — Launches automatically at Windows startup, remembers your previously connected devices (even if Bluetooth takes a few seconds to reconnect after a restart), sets **MultiHeadphone** as the Windows default speaker, starts sharing, and syncs automatically.
 - **Per-App or Full System Audio Source** — Share **System Audio (All Apps)** or route a single app (Chrome, Spotify, VLC, Discord, etc.) using Windows Process Loopback.
-- **Taskbar Speaker Integration** — Optional `MultiHeadphone` speaker entry in your Windows taskbar sound menu (`Win + Ctrl + V`) that auto-starts streaming when selected.
-- **Classic Native Windows UI** — Automatically follows your Windows Light or Dark system theme and runs quietly in the system tray when closed.
+- **Taskbar Speaker Integration & System Tray Mode** — Adds a `MultiHeadphone` speaker entry in your Windows taskbar sound menu (`Win + Ctrl + V`) and runs quietly in the system tray when closed.
 
 ---
 
@@ -73,10 +67,13 @@ Right beside each device name (A, B, C, D) is a 4-button bar:
 
 Wireless or virtual speakers can have a slight delay compared to wired speakers. You have two easy ways to sync them:
 
-### Automatic Sync (1 click)
+### Automatic Sync (1 Click + Ultrasonic Background Auto-Sync)
 1. Turn up your speakers so your PC's microphone can hear them.
-2. Click **Sync Audio**.
-3. MultiHeadphone briefly pauses music, switches speakers to Stereo, plays a few quick chirps on each speaker, calculates the exact delay, restores all your settings (including Left/Right/Mono), and resumes sharing automatically.
+2. Click **Sync Audio** for an initial quiet acoustic calibration using near-ultrasonic (`17.8–19.6 kHz`) chirps.
+3. Keep **Auto-sync in background** checked so MultiHeadphone automatically re-checks and corrects Bluetooth/wireless clock drift every 10 minutes using inaudible ultrasonic chirps **without stopping or muting your music**.
+
+### Per-Device Sound / EQ (Bass, Treble & More)
+Each device card includes a **Sound** dropdown right below the speaker's name with 7 studio-tuned profiles (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can dedicate bass to one speaker and treble to another.
 
 ### Manual Fine-Tuning
 1. Click **Test** to play a simultaneous beep and steady tone on all speakers.

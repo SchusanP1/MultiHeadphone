@@ -75,7 +75,10 @@ namespace MultiHeadphone
                 activeSlots[i].MutedForSync = true;
             }
 
-            float[] chirp48k = BuildLogChirp(Sr, ChirpSec, 600.0, 2200.0);
+            const double ultraChirpSec = 0.060;
+            const double ultraF0 = 17800.0;
+            const double ultraF1 = 19600.0;
+            float[] chirp48k = BuildLogChirp(Sr, ultraChirpSec, ultraF0, ultraF1);
 
             Thread feederThread = null;
             Thread micThread = null;
@@ -113,9 +116,10 @@ namespace MultiHeadphone
 
                 // 3. Start ONE continuous microphone recording
                 micRunning = true;
+                long micStartTick = 0;
                 micThread = new Thread(new ThreadStart(delegate
                 {
-                    RecordMicLoop(micId, rb, micSamples, ref micRate, ref micStartRingFrame, ref micErr, micReady);
+                    RecordMicLoop(micId, rb, micSamples, ref micRate, ref micStartRingFrame, ref micStartTick, ref micErr, micReady);
                 }));
                 micThread.IsBackground = true;
                 micThread.Priority = ThreadPriority.Highest;
@@ -167,11 +171,17 @@ namespace MultiHeadphone
                     RestoreSlots(activeSlots, savedLatency);
                     return res;
                 }
+                if (micRate < 40000)
+                {
+                    res.Message = "Microphone sample rate too low for ultrasonic sync.";
+                    RestoreSlots(activeSlots, savedLatency);
+                    return res;
+                }
 
-                // 5. Analyze the SINGLE continuous recording with normalized matched-filter cross-correlation
+                // 5. Analyze the SINGLE continuous recording at full micRate with 16.5 kHz high-pass filter
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
-                float[] rec12k = HighPass(Downsample(micSamples, micRate, CorrRate));
-                float[] refChirp = HighPass(BuildLogChirp(CorrRate, ChirpSec, 600.0, 2200.0));
+                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16500.0);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, ultraChirpSec, ultraF0, ultraF1), micRate, 16500.0);
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -181,18 +191,18 @@ namespace MultiHeadphone
                     List<double> lags = new List<double>();
                     for (int r = 0; r < rounds; r++)
                     {
-                        double nominalIdx = (emitFrames[i, r] - micStartRingFrame) * ((double)CorrRate / Sr);
-                        int sStart = Math.Max(0, (int)Math.Floor(nominalIdx + CorrRate * 0.020));
-                        int sEnd = Math.Min(rec12k.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + CorrRate * 0.750));
+                        double nominalIdx = (emitFrames[i, r] - micStartRingFrame) * ((double)micRate / Sr);
+                        int sStart = Math.Max(0, (int)Math.Floor(nominalIdx + micRate * 0.020));
+                        int sEnd = Math.Min(recFull.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + micRate * 0.750));
                         if (sEnd <= sStart) continue;
 
                         int bestIdx;
                         double snr;
                         double ncc;
-                        if (FindChirpPeak(rec12k, refChirp, refEnergy, sStart, sEnd, out bestIdx, out snr, out ncc)
-                            && ((ncc >= 0.18 && snr >= 1.8) || (ncc >= 0.12 && snr >= 2.3)))
+                        if (FindChirpPeak(recFull, refChirp, refEnergy, sStart, sEnd, micRate, out bestIdx, out snr, out ncc)
+                            && ((ncc >= 0.14 && snr >= 1.6) || (ncc >= 0.10 && snr >= 2.0)))
                         {
-                            double lag = (bestIdx - nominalIdx) * (1000.0 / CorrRate);
+                            double lag = (bestIdx - nominalIdx) * (1000.0 / micRate);
                             lags.Add(lag);
                         }
                     }
@@ -269,6 +279,223 @@ namespace MultiHeadphone
                 engine.Stop();
                 AudioDevices.RestoreSilencedSessions(silenced);
                 Thread.Sleep(120);
+            }
+        }
+
+        /// <summary>
+        /// Measures acoustic alignment in the background WHILE music continues playing uninterrupted.
+        /// Injects brief post-EQ chirps into one speaker at a time without stopping AudioEngine or muting any app.
+        /// </summary>
+        public static AutoSyncResult MeasureLiveInBackground(AudioEngine engine, List<OutputSlotConfig> slots, Action<string> progress)
+        {
+            AutoSyncResult res = new AutoSyncResult();
+            if (engine == null || !engine.IsSharing)
+            {
+                res.Message = "Audio sharing is not active.";
+                return res;
+            }
+
+            List<OutputSlotConfig> activeSlots = new List<OutputSlotConfig>();
+            List<int> origIndices = new List<int>();
+            if (slots != null)
+            {
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    if (slots[i] != null && !string.IsNullOrEmpty(slots[i].DeviceId))
+                    {
+                        activeSlots.Add(slots[i]);
+                        origIndices.Add(i);
+                    }
+                }
+            }
+            if (activeSlots.Count < 2)
+            {
+                res.Message = "Select at least 2 output devices to sync.";
+                return res;
+            }
+
+            string micId = SelectSyncMicrophoneId();
+            if (string.IsNullOrEmpty(micId))
+            {
+                res.Message = "No active microphone found for background auto-sync.";
+                return res;
+            }
+
+            int n = activeSlots.Count;
+            const double liveChirpSec = 0.060;
+            const double ultraF0 = 17800.0;
+            const double ultraF1 = 19600.0;
+            float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, ultraF0, ultraF1);
+
+            Thread micThread = null;
+            List<float> micSamples = new List<float>(Sr * 8);
+            int micRate = 48000;
+            string micErr = null;
+            long micStartRingFrame = 0;
+            long micStartTick = 0;
+            ManualResetEvent micReady = new ManualResetEvent(false);
+
+            try
+            {
+                if (progress != null) progress("Background Auto-Sync: listening...");
+
+                micRunning = true;
+                micThread = new Thread(new ThreadStart(delegate
+                {
+                    RecordMicLoop(micId, null, micSamples, ref micRate, ref micStartRingFrame, ref micStartTick, ref micErr, micReady);
+                }));
+                micThread.IsBackground = true;
+                micThread.Priority = ThreadPriority.Highest;
+                micThread.SetApartmentState(ApartmentState.MTA);
+                micThread.Start();
+
+                micReady.WaitOne(2500);
+                if (micErr != null)
+                {
+                    res.Message = micErr;
+                    return res;
+                }
+
+                Thread.Sleep(80);
+
+                const int rounds = 4;
+                long[,] emitTicks = new long[n, rounds];
+                double[,] emitPadSec = new double[n, rounds];
+
+                for (int r = 0; r < rounds; r++)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (!engine.IsSharing)
+                        {
+                            res.Message = "Sharing stopped.";
+                            return res;
+                        }
+
+                        activeSlots[i].LiveChirp = chirp48k;
+                        activeSlots[i].LiveChirpRate = Sr;
+                        activeSlots[i].LiveChirpPos = 0.0;
+                        activeSlots[i].LiveChirpEmitPaddingSec = 0.0;
+                        Interlocked.Exchange(ref activeSlots[i].LiveChirpEmitTick, 0);
+                        activeSlots[i].LiveChirpActive = true;
+
+                        long tick = 0;
+                        for (int w = 0; w < 150; w++)
+                        {
+                            tick = Interlocked.Read(ref activeSlots[i].LiveChirpEmitTick);
+                            if (tick > 0) break;
+                            Thread.Sleep(1);
+                        }
+                        emitTicks[i, r] = tick;
+                        emitPadSec[i, r] = activeSlots[i].LiveChirpEmitPaddingSec;
+
+                        Thread.Sleep(780);
+                        activeSlots[i].LiveChirpActive = false;
+                    }
+                }
+
+                Thread.Sleep(220);
+                micRunning = false;
+                micThread.Join(1000);
+                micThread = null;
+
+                if (micSamples.Count < micRate || micStartTick <= 0)
+                {
+                    res.Message = "Background Auto-Sync: not enough audio captured.";
+                    return res;
+                }
+                if (micRate < 40000)
+                {
+                    res.Message = "Background Auto-Sync skipped (mic sample rate too low for ultrasonic sync).";
+                    return res;
+                }
+
+                // Correlate at full mic sample rate with a 16.5 kHz high-pass filter so audible music is stripped out
+                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16500.0);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, liveChirpSec, ultraF0, ultraF1), micRate, 16500.0);
+                double refEnergy = 0;
+                for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
+
+                double[] medianLagMs = new double[n];
+                for (int i = 0; i < n; i++)
+                {
+                    List<double> lags = new List<double>();
+                    for (int r = 0; r < rounds; r++)
+                    {
+                        if (emitTicks[i, r] <= 0) continue;
+                        double emitSec = (double)(emitTicks[i, r] - micStartTick) / Stopwatch.Frequency + emitPadSec[i, r];
+                        double nominalIdx = emitSec * micRate;
+                        int sStart = Math.Max(0, (int)Math.Floor(nominalIdx + micRate * 0.005));
+                        int sEnd = Math.Min(recFull.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + micRate * 0.750));
+                        if (sEnd <= sStart) continue;
+
+                        int bestIdx;
+                        double snr;
+                        double ncc;
+                        if (FindChirpPeak(recFull, refChirp, refEnergy, sStart, sEnd, micRate, out bestIdx, out snr, out ncc)
+                            && ((ncc >= 0.14 && snr >= 1.6) || (ncc >= 0.10 && snr >= 2.0)))
+                        {
+                            double lag = (bestIdx - nominalIdx) * (1000.0 / micRate);
+                            lags.Add(lag);
+                        }
+                    }
+
+                    if (lags.Count == 0)
+                    {
+                        res.Message = "Background Auto-Sync skipped (music too loud for device " + (char)('A' + origIndices[i]) + ").";
+                        return res;
+                    }
+
+                    lags.Sort();
+                    List<double> bestCluster = new List<double>();
+                    for (int a = 0; a < lags.Count; a++)
+                    {
+                        List<double> cur = new List<double>();
+                        for (int b = 0; b < lags.Count; b++)
+                        {
+                            if (Math.Abs(lags[b] - lags[a]) <= 25.0) cur.Add(lags[b]);
+                        }
+                        if (cur.Count > bestCluster.Count) bestCluster = cur;
+                    }
+                    if (lags.Count >= 2 && bestCluster.Count < 2)
+                    {
+                        res.Message = "Background Auto-Sync skipped (inconsistent reading on " + (char)('A' + origIndices[i]) + ").";
+                        return res;
+                    }
+                    bestCluster.Sort();
+                    medianLagMs[i] = bestCluster[bestCluster.Count / 2];
+                }
+
+                double maxLag = medianLagMs[0];
+                for (int i = 1; i < n; i++)
+                    if (medianLagMs[i] > maxLag) maxLag = medianLagMs[i];
+
+                res.DelaysMs = new int[slots.Count];
+                List<string> summary = new List<string>();
+                for (int i = 0; i < n; i++)
+                {
+                    int d = (int)Math.Round(maxLag - medianLagMs[i]);
+                    if (d < 0) d = 0;
+                    if (d > 1000) d = 1000;
+                    res.DelaysMs[origIndices[i]] = d;
+                    summary.Add(((char)('A' + origIndices[i])) + "=" + d + "ms");
+                }
+
+                res.Success = true;
+                res.Message = "Auto-Synced! (" + string.Join(", ", summary.ToArray()) + ")";
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Message = "Background Auto-Sync error: " + ex.Message;
+                return res;
+            }
+            finally
+            {
+                for (int i = 0; i < activeSlots.Count; i++)
+                    activeSlots[i].LiveChirpActive = false;
+                micRunning = false;
+                if (micThread != null) { try { micThread.Join(600); } catch { } }
             }
         }
 
@@ -355,7 +582,7 @@ namespace MultiHeadphone
         }
 
         static void RecordMicLoop(string micId, StereoRingBuffer rb, List<float> dst, ref int micRate,
-            ref long micStartRingFrame, ref string err, ManualResetEvent ready)
+            ref long micStartRingFrame, ref long micStartTick, ref string err, ManualResetEvent ready)
         {
             IMMDeviceEnumerator en = null;
             IMMDevice dev = null;
@@ -387,7 +614,8 @@ namespace MultiHeadphone
                 cap = (IAudioCaptureClient)obj;
 
                 client.Start();
-                micStartRingFrame = rb.WritePosition;
+                micStartTick = Stopwatch.GetTimestamp();
+                micStartRingFrame = rb != null ? rb.WritePosition : 0;
                 ready.Set();
 
                 byte[] raw = new byte[32768];
@@ -475,13 +703,48 @@ namespace MultiHeadphone
             return dst;
         }
 
+        static float[] BiquadHighPass2(float[] src, int sr, double freq)
+        {
+            double w0 = 2.0 * Math.PI * freq / sr;
+            double cosW0 = Math.Cos(w0);
+            double sinW0 = Math.Sin(w0);
+            double alpha = sinW0 / (2.0 * 0.7071);
+            double a0 = 1.0 + alpha;
+            double b0 = ((1.0 + cosW0) * 0.5) / a0;
+            double b1 = (-(1.0 + cosW0)) / a0;
+            double b2 = b0;
+            double a1 = (-2.0 * cosW0) / a0;
+            double a2 = (1.0 - alpha) / a0;
+
+            float[] buf = new float[src.Length];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                float[] input = (pass == 0) ? src : buf;
+                double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+                for (int i = 0; i < input.Length; i++)
+                {
+                    double x0 = input[i];
+                    double y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                    x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+                    buf[i] = (float)y0;
+                }
+            }
+            return buf;
+        }
+
         static bool FindChirpPeak(float[] rec, float[] refChirp, double refEnergy, int start, int end,
+            out int bestIdx, out double snr, out double bestNcc)
+        {
+            return FindChirpPeak(rec, refChirp, refEnergy, start, end, CorrRate, out bestIdx, out snr, out bestNcc);
+        }
+
+        static bool FindChirpPeak(float[] rec, float[] refChirp, double refEnergy, int start, int end, int sampleRate,
             out int bestIdx, out double snr, out double bestNcc)
         {
             bestIdx = start;
             bestNcc = 0;
             double best = 0;
-            int step = 2;
+            int step = sampleRate >= 40000 ? 4 : 2;
             int len = (end - start) / step + 1;
             double[] mags = new double[len];
 
@@ -502,8 +765,8 @@ namespace MultiHeadphone
                 if (ncc > best) { best = ncc; bestIdx = i; }
             }
 
-            int f0 = Math.Max(start, bestIdx - 4);
-            int f1 = Math.Min(end, bestIdx + 4);
+            int f0 = Math.Max(start, bestIdx - step * 2);
+            int f1 = Math.Min(end, bestIdx + step * 2);
             for (int i = f0; i <= f1; i++)
             {
                 double dot = 0;
@@ -521,7 +784,7 @@ namespace MultiHeadphone
 
             bestNcc = best;
             // Compute noise floor excluding +/-20ms around the peak
-            int guard = (int)(CorrRate * 0.020);
+            int guard = (int)(sampleRate * 0.020);
             double noiseSum = 0;
             int noiseCnt = 0;
             for (int idx = 0; idx < k; idx++)

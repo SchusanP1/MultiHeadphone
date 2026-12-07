@@ -52,6 +52,7 @@ namespace MultiHeadphone
 
         Panel cardsPanel;
         CheckBox launchAtStartupChk;
+        CheckBox autoSyncBgChk;
         Label statusDot;
         Label statusText;
         Label versionLbl;
@@ -62,7 +63,9 @@ namespace MultiHeadphone
         NotifyIcon tray;
         ToolStripMenuItem trayShareItem;
         ToolStripMenuItem trayTestItem;
+        ToolStripMenuItem trayAutoSyncItem;
         System.Windows.Forms.Timer taskbarTimer;
+        System.Windows.Forms.Timer bgAutoSyncTimer;
         System.Windows.Forms.Timer saveTimer;
         string virtualSpeakerId;
         string previousDefaultId;
@@ -74,6 +77,8 @@ namespace MultiHeadphone
         bool shownTrayTip;
         bool resumeShareAfterTest;
         bool suppressEvents;
+        bool pendingAutoSync = true;
+        bool startupConfigured;
 
         static string SettingsPath
         {
@@ -121,6 +126,19 @@ namespace MultiHeadphone
             RebuildOutputControls();
             UpdateButtons();
             StartTaskbarWatcher();
+            bgAutoSyncTimer = new System.Windows.Forms.Timer();
+            bgAutoSyncTimer.Interval = 600000; // every 10 minutes
+            bgAutoSyncTimer.Tick += delegate
+            {
+                if (autoSyncBgChk != null && autoSyncBgChk.Checked
+                    && engine.IsSharing && engine.IsAudioActive
+                    && !isAutoSyncing && !engine.IsTesting)
+                {
+                    RunBackgroundAutoSync();
+                }
+            };
+            bgAutoSyncTimer.Start();
+
             saveTimer = new System.Windows.Forms.Timer();
             saveTimer.Interval = 400;
             saveTimer.Tick += delegate { saveTimer.Stop(); WriteSettingsToDisk(); };
@@ -147,12 +165,34 @@ namespace MultiHeadphone
             taskbarTimer.Tick += delegate { PollTaskbarSelection(); };
             taskbarTimer.Start();
 
-            // If Windows is ALREADY set to the MultiHeadphone virtual speaker on launch, start sharing right away!
-            if (!string.IsNullOrEmpty(virtualSpeakerId) &&
-                string.Equals(lastObservedDefaultId, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+            // Auto-activate on launch: set MultiHeadphone as Windows default speaker, start sharing, and sync once audio plays
+            if (!string.IsNullOrEmpty(virtualSpeakerId))
             {
+                try
+                {
+                    if (!string.Equals(lastObservedDefaultId, virtualSpeakerId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        previousDefaultId = lastObservedDefaultId;
+                        AudioDevices.SetDefaultRenderDevice(virtualSpeakerId);
+                        lastObservedDefaultId = virtualSpeakerId;
+                        switchedToVirtual = true;
+                    }
+                }
+                catch { }
+            }
+            if (!engine.IsSharing && CountConnectedOutputSlots() >= 1)
+            {
+                pendingAutoSync = true;
                 RestartSharing();
             }
+        }
+
+        int CountConnectedOutputSlots()
+        {
+            int c = 0;
+            foreach (OutputSlotConfig s in slots)
+                if (s != null && !string.IsNullOrEmpty(s.DeviceId)) c++;
+            return c;
         }
 
         void PollTaskbarSelection()
@@ -164,6 +204,13 @@ namespace MultiHeadphone
             if (pollTickCount % 2 == 0)
             {
                 CheckForDeviceListChanges();
+            }
+
+            if (pendingAutoSync && autoSyncBgChk != null && autoSyncBgChk.Checked
+                && engine.IsSharing && engine.IsAudioActive && CountConnectedOutputSlots() >= 2)
+            {
+                pendingAutoSync = false;
+                RunBackgroundAutoSync();
             }
 
             if (string.IsNullOrEmpty(virtualSpeakerId)) return;
@@ -422,7 +469,24 @@ namespace MultiHeadphone
             launchAtStartupChk.Checked = IsStartupEnabled();
             launchAtStartupChk.CheckedChanged += delegate
             {
-                if (!suppressEvents) SetStartupEnabled(launchAtStartupChk.Checked);
+                if (!suppressEvents)
+                {
+                    startupConfigured = true;
+                    SetStartupEnabled(launchAtStartupChk.Checked);
+                    SaveSettings();
+                }
+            };
+
+            autoSyncBgChk = new CheckBox();
+            autoSyncBgChk.Text = "Auto-sync in background";
+            autoSyncBgChk.AutoSize = true;
+            autoSyncBgChk.ForeColor = Theme.Text;
+            autoSyncBgChk.BackColor = Theme.Bg;
+            autoSyncBgChk.Checked = true;
+            autoSyncBgChk.CheckedChanged += delegate
+            {
+                if (trayAutoSyncItem != null) trayAutoSyncItem.Checked = autoSyncBgChk.Checked;
+                if (!suppressEvents) SaveSettings();
             };
 
             // Bottom status bar + Quit button in bottom-right corner
@@ -465,7 +529,7 @@ namespace MultiHeadphone
                 btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
                 mixerLbl, mixerCombo, boostChk,
                 outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
-                testBtn, syncBtn, shareBtn, cardsPanel, launchAtStartupChk,
+                testBtn, syncBtn, shareBtn, cardsPanel, launchAtStartupChk, autoSyncBgChk,
                 statusDot, statusText, versionLbl, quitBtn
             });
         }
@@ -489,6 +553,14 @@ namespace MultiHeadphone
             trayTestItem = new ToolStripMenuItem("Test Sync");
             trayTestItem.Click += delegate { ToggleTest(); };
 
+            trayAutoSyncItem = new ToolStripMenuItem("Auto-Sync in Background");
+            trayAutoSyncItem.CheckOnClick = true;
+            trayAutoSyncItem.Checked = autoSyncBgChk.Checked;
+            trayAutoSyncItem.Click += delegate
+            {
+                autoSyncBgChk.Checked = trayAutoSyncItem.Checked;
+            };
+
             ToolStripMenuItem exitItem = new ToolStripMenuItem("Quit");
             exitItem.Click += delegate { QuitApp(); };
 
@@ -496,6 +568,7 @@ namespace MultiHeadphone
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(trayShareItem);
             menu.Items.Add(trayTestItem);
+            menu.Items.Add(trayAutoSyncItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
             tray.ContextMenuStrip = menu;
@@ -542,6 +615,7 @@ namespace MultiHeadphone
             }
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemThemeChanged;
             if (taskbarTimer != null) { taskbarTimer.Stop(); taskbarTimer.Dispose(); }
+            if (bgAutoSyncTimer != null) { bgAutoSyncTimer.Stop(); bgAutoSyncTimer.Dispose(); }
             if (saveTimer != null) { if (saveTimer.Enabled) WriteSettingsToDisk(); saveTimer.Stop(); saveTimer.Dispose(); }
             engine.Dispose();
             RestoreRealSpeakerIfNeeded();
@@ -637,9 +711,30 @@ namespace MultiHeadphone
 
         void RefreshDeviceLists()
         {
+            string[] prevIds = new string[slots.Count];
+            for (int i = 0; i < slots.Count; i++) prevIds[i] = slots[i].DeviceId;
+
             LoadRenderAndCaptureLists();
             PopulateSources();
             RebuildOutputControls();
+
+            bool slotsChanged = (prevIds.Length != slots.Count);
+            if (!slotsChanged)
+            {
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    if (!string.Equals(prevIds[i], slots[i].DeviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        slotsChanged = true;
+                        break;
+                    }
+                }
+            }
+            if (slotsChanged && engine.IsSharing)
+            {
+                pendingAutoSync = true;
+                RestartSharing();
+            }
         }
 
         void LoadRenderAndCaptureLists()
@@ -727,19 +822,33 @@ namespace MultiHeadphone
         {
             suppressEvents = true;
 
-            // Ensure every slot points to a valid, unique active device (no duplicates allowed)
+            // Ensure every slot points to a valid, unique active device while remembering PreferredDeviceId across disconnects
             HashSet<string> assigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool[] matchedPreferred = new bool[slots.Count];
             bool anyBluetooth = false;
+
+            // Pass 1: restore any slot whose preferred (or current) device is connected
             for (int i = 0; i < slots.Count; i++)
             {
                 OutputSlotConfig s = slots[i];
-                AudioDeviceInfo found = FindRenderDevice(s.DeviceId);
+                string prefId = !string.IsNullOrEmpty(s.PreferredDeviceId) ? s.PreferredDeviceId : s.DeviceId;
+                AudioDeviceInfo found = FindRenderDevice(prefId);
                 if (found != null && assigned.Add(found.Id))
                 {
+                    s.DeviceId = found.Id;
                     s.DeviceName = found.Name;
+                    s.PreferredDeviceId = found.Id;
+                    s.PreferredDeviceName = found.Name;
                     s.IsBluetooth = found.IsBluetooth;
+                    matchedPreferred[i] = true;
                 }
-                else
+            }
+
+            // Pass 2: for disconnected preferred devices, use an unused fallback temporarily without erasing PreferredDeviceId
+            for (int i = 0; i < slots.Count; i++)
+            {
+                OutputSlotConfig s = slots[i];
+                if (!matchedPreferred[i])
                 {
                     AudioDeviceInfo unused = null;
                     foreach (AudioDeviceInfo d in renderDevices)
@@ -748,13 +857,20 @@ namespace MultiHeadphone
                     {
                         s.DeviceId = unused.Id;
                         s.DeviceName = unused.Name;
+                        if (string.IsNullOrEmpty(s.PreferredDeviceId))
+                        {
+                            s.PreferredDeviceId = unused.Id;
+                            s.PreferredDeviceName = unused.Name;
+                        }
                         s.IsBluetooth = unused.IsBluetooth;
                         assigned.Add(unused.Id);
                     }
                     else
                     {
                         s.DeviceId = null;
-                        s.DeviceName = "(No other device connected)";
+                        s.DeviceName = !string.IsNullOrEmpty(s.PreferredDeviceName)
+                            ? "(Waiting for " + s.PreferredDeviceName + "...)"
+                            : "(No other device connected)";
                         s.IsBluetooth = false;
                     }
                 }
@@ -812,6 +928,8 @@ namespace MultiHeadphone
                     {
                         slot.DeviceId = chosen.Id;
                         slot.DeviceName = chosen.Name;
+                        slot.PreferredDeviceId = chosen.Id;
+                        slot.PreferredDeviceName = chosen.Name;
                         slot.IsBluetooth = chosen.IsBluetooth;
                         RebuildOutputControls();
                         SaveSettings();
@@ -882,7 +1000,7 @@ namespace MultiHeadphone
                 OutputSlotConfig slot = slots[i];
                 int slotIdx = i;
                 RoundedCard card = new RoundedCard();
-                card.Bounds = new Rectangle(0, cy, InnerW, 114);
+                card.Bounds = new Rectangle(0, cy, InnerW, 144);
 
                 // Badge A / B / C / D
                 BadgeLabel badge = new BadgeLabel();
@@ -910,13 +1028,40 @@ namespace MultiHeadphone
                 nameLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
                 nameLbl.Bounds = new Rectangle(46, 16, chPill.Left - 54, 22);
 
+                // Sound / EQ profile dropdown right below the speaker's name (Normal / Bass / Treble)
+                Label toneLbl = new Label();
+                toneLbl.Text = "Sound";
+                toneLbl.ForeColor = Theme.Muted;
+                toneLbl.BackColor = Theme.Card;
+                toneLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
+                toneLbl.Bounds = new Rectangle(14, 48, 56, 20);
+
+                ComboBox toneCombo = MakeDarkCombo(74, 44, InnerW - 88);
+                toneCombo.Items.AddRange(new object[]
+                {
+                    "Normal",
+                    "Bass (Marshall / MacBook)",
+                    "Treble (Crisp & Airy)",
+                    "Vocal (Clear Dialogue)",
+                    "Club / Party",
+                    "Warm / Acoustic",
+                    "Movie / Cinema"
+                });
+                toneCombo.SelectedIndex = Math.Max(0, Math.Min(toneCombo.Items.Count - 1, (int)slot.ToneMode));
+                toneCombo.SelectedIndexChanged += delegate
+                {
+                    if (suppressEvents) return;
+                    slot.ToneMode = (SlotToneMode)Math.Max(0, toneCombo.SelectedIndex);
+                    SaveSettings();
+                };
+
                 // Volume row
                 Label volLbl = new Label();
                 volLbl.Text = "Volume";
                 volLbl.ForeColor = Theme.Muted;
                 volLbl.BackColor = Theme.Card;
                 volLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-                volLbl.Bounds = new Rectangle(14, 50, 56, 20);
+                volLbl.Bounds = new Rectangle(14, 80, 56, 20);
 
                 Label volVal = new Label();
                 volVal.Text = slot.VolumePercent + "%";
@@ -924,14 +1069,14 @@ namespace MultiHeadphone
                 volVal.ForeColor = Theme.Text;
                 volVal.BackColor = Theme.Card;
                 volVal.Font = Theme.Font(8.75f, FontStyle.Regular);
-                volVal.Bounds = new Rectangle(InnerW - 62, 48, 48, 22);
+                volVal.Bounds = new Rectangle(InnerW - 62, 78, 48, 22);
 
                 DarkSlider volSlider = new DarkSlider();
                 volSlider.Minimum = 0;
                 volSlider.Maximum = 100;
                 volSlider.Value = slot.VolumePercent;
                 volSlider.Tag = "vol_" + slotIdx;
-                volSlider.Bounds = new Rectangle(74, 48, InnerW - 142, 22);
+                volSlider.Bounds = new Rectangle(74, 78, InnerW - 142, 22);
                 volSlider.ValueChanged += delegate
                 {
                     slot.VolumePercent = volSlider.Value;
@@ -955,7 +1100,7 @@ namespace MultiHeadphone
                 latLbl.ForeColor = Theme.Muted;
                 latLbl.BackColor = Theme.Card;
                 latLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-                latLbl.Bounds = new Rectangle(14, 80, 56, 20);
+                latLbl.Bounds = new Rectangle(14, 110, 56, 20);
 
                 TextBox latBox = new TextBox();
                 latBox.Text = slot.LatencyMs.ToString();
@@ -964,13 +1109,13 @@ namespace MultiHeadphone
                 latBox.BorderStyle = BorderStyle.FixedSingle;
                 latBox.TextAlign = HorizontalAlignment.Right;
                 latBox.Font = Theme.Font(8.75f, FontStyle.Regular);
-                latBox.Bounds = new Rectangle(InnerW - 64, 78, 50, 22);
+                latBox.Bounds = new Rectangle(InnerW - 64, 108, 50, 22);
 
                 DarkSlider latSlider = new DarkSlider();
                 latSlider.Minimum = 0;
                 latSlider.Maximum = 500;
                 latSlider.Value = Math.Min(500, slot.LatencyMs);
-                latSlider.Bounds = new Rectangle(74, 78, InnerW - 146, 22);
+                latSlider.Bounds = new Rectangle(74, 108, InnerW - 146, 22);
                 latSlider.ValueChanged += delegate
                 {
                     slot.LatencyMs = latSlider.Value;
@@ -994,18 +1139,20 @@ namespace MultiHeadphone
                 card.Controls.AddRange(new Control[]
                 {
                     badge, nameLbl, chPill,
+                    toneLbl, toneCombo,
                     volLbl, volSlider, volVal,
                     latLbl, latSlider, latBox
                 });
                 cardsPanel.Controls.Add(card);
-                cy += 124;
+                cy += 154;
             }
 
             cardsPanel.Height = cy;
             cardsPanel.ResumeLayout();
 
-            // Position startup option, footer and resize window height neatly
+            // Position startup option, background auto-sync option, footer and resize window height neatly
             launchAtStartupChk.Location = new Point(Pad, cardsPanel.Bottom + 4);
+            autoSyncBgChk.Location = new Point(Pad + InnerW - autoSyncBgChk.Width, cardsPanel.Bottom + 4);
             int footY = launchAtStartupChk.Bottom + 8;
             statusDot.Location = new Point(Pad, footY + 2);
             statusText.Bounds = new Rectangle(Pad + 18, footY + 2, InnerW - 134, 20);
@@ -1187,6 +1334,66 @@ namespace MultiHeadphone
             t.Start();
         }
 
+        void RunBackgroundAutoSync()
+        {
+            if (isAutoSyncing || !engine.IsSharing) return;
+            isAutoSyncing = true;
+            UpdateButtons();
+
+            List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
+            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
+            {
+                AutoSyncResult result = AutoSync.MeasureLiveInBackground(engine, snapshot, delegate(string msg)
+                {
+                    if (!IsDisposed)
+                    {
+                        try { BeginInvoke(new Action(delegate { SetStatus(Theme.Accent, msg); })); } catch { }
+                    }
+                });
+
+                if (!IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            isAutoSyncing = false;
+                            if (result.Success && result.DelaysMs != null)
+                            {
+                                bool changed = false;
+                                for (int i = 0; i < Math.Min(slots.Count, result.DelaysMs.Length); i++)
+                                {
+                                    if (Math.Abs(slots[i].LatencyMs - result.DelaysMs[i]) >= 3)
+                                    {
+                                        slots[i].LatencyMs = result.DelaysMs[i];
+                                        changed = true;
+                                    }
+                                }
+                                if (changed)
+                                {
+                                    RebuildCardsOnly();
+                                    SaveSettings();
+                                    SetStatus(Theme.Good, result.Message);
+                                }
+                                else
+                                {
+                                    SetStatus(Theme.Good, "In sync (" + result.Message + ")");
+                                }
+                            }
+                            else if (!string.IsNullOrEmpty(result.Message))
+                            {
+                                SetStatus(Theme.Muted, result.Message);
+                            }
+                            UpdateButtons();
+                        }));
+                    }
+                    catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
         void UpdateButtons()
         {
             testBtn.Enabled = !isAutoSyncing;
@@ -1259,6 +1466,18 @@ namespace MultiHeadphone
                         string v = line.Substring(eq + 1).Trim();
                         if (k == "LinkVolumes") linkVolumesChk.Checked = (v == "1");
                         else if (k == "ShowAll") showAllChk.Checked = (v == "1");
+                        else if (k == "StartupConfigured")
+                        {
+                            startupConfigured = true;
+                            bool wantStartup = (v != "0");
+                            launchAtStartupChk.Checked = wantStartup;
+                            SetStartupEnabled(wantStartup);
+                        }
+                        else if (k == "AutoSyncBackground")
+                        {
+                            autoSyncBgChk.Checked = (v != "0");
+                            if (trayAutoSyncItem != null) trayAutoSyncItem.Checked = autoSyncBgChk.Checked;
+                        }
                         else if (k == "VolumeMixer")
                         {
                             int vm;
@@ -1291,10 +1510,21 @@ namespace MultiHeadphone
                                 string prop = k.Substring(dot + 1);
                                 int n;
                                 ChannelMode cm;
-                                if (prop == "Id") loaded[idx].DeviceId = v;
+                                SlotToneMode tm;
+                                if (prop == "Id")
+                                {
+                                    loaded[idx].DeviceId = v;
+                                    loaded[idx].PreferredDeviceId = v;
+                                }
+                                else if (prop == "Name")
+                                {
+                                    loaded[idx].DeviceName = v;
+                                    loaded[idx].PreferredDeviceName = v;
+                                }
                                 else if (prop == "Volume" && int.TryParse(v, out n)) loaded[idx].VolumePercent = Math.Max(0, Math.Min(100, n));
                                 else if (prop == "Latency" && int.TryParse(v, out n)) loaded[idx].LatencyMs = Math.Max(0, Math.Min(2000, n));
                                 else if (prop == "Channel" && Enum.TryParse<ChannelMode>(v, true, out cm)) loaded[idx].ChannelMode = cm;
+                                else if (prop == "Tone" && Enum.TryParse<SlotToneMode>(v, true, out tm)) loaded[idx].ToneMode = tm;
                             }
                         }
                     }
@@ -1306,6 +1536,11 @@ namespace MultiHeadphone
                 }
             }
             catch { }
+            if (!startupConfigured)
+            {
+                launchAtStartupChk.Checked = true;
+                SetStartupEnabled(true);
+            }
             PopulateSources();
             suppressEvents = false;
         }
@@ -1353,14 +1588,20 @@ namespace MultiHeadphone
                 sb.AppendLine("# MultiHeadphone settings");
                 sb.AppendLine("LinkVolumes=" + (linkVolumesChk.Checked ? "1" : "0"));
                 sb.AppendLine("ShowAll=" + (showAllChk.Checked ? "1" : "0"));
+                sb.AppendLine("StartupConfigured=" + (launchAtStartupChk.Checked ? "1" : "0"));
+                sb.AppendLine("AutoSyncBackground=" + (autoSyncBgChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
                 sb.AppendLine("SlotCount=" + slots.Count);
                 for (int i = 0; i < slots.Count; i++)
                 {
-                    sb.AppendLine("Slot" + i + ".Id=" + (slots[i].DeviceId ?? ""));
+                    string saveId = !string.IsNullOrEmpty(slots[i].PreferredDeviceId) ? slots[i].PreferredDeviceId : (slots[i].DeviceId ?? "");
+                    string saveName = !string.IsNullOrEmpty(slots[i].PreferredDeviceName) ? slots[i].PreferredDeviceName : (slots[i].DeviceName ?? "");
+                    sb.AppendLine("Slot" + i + ".Id=" + saveId);
+                    sb.AppendLine("Slot" + i + ".Name=" + saveName);
                     sb.AppendLine("Slot" + i + ".Volume=" + slots[i].VolumePercent);
                     sb.AppendLine("Slot" + i + ".Latency=" + slots[i].LatencyMs);
                     sb.AppendLine("Slot" + i + ".Channel=" + slots[i].ChannelMode);
+                    sb.AppendLine("Slot" + i + ".Tone=" + slots[i].ToneMode);
                 }
                 File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
             }
