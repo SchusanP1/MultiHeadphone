@@ -19,7 +19,7 @@ namespace MultiHeadphone
     internal static class AutoSync
     {
         const int Sr = 48000;
-        const double ChirpSec = 0.120;
+        const double ChirpSec = 0.035;
         const int CorrRate = 12000;
 
         static volatile bool feedRunning;
@@ -71,12 +71,11 @@ namespace MultiHeadphone
                 savedChannel[i] = activeSlots[i].ChannelMode;
                 activeSlots[i].LatencyMs = 0;
                 activeSlots[i].ChannelMode = ChannelMode.Stereo; // put all speakers in Stereo mode for sync
-                activeSlots[i].VolumePercent = 100; // maximize audibility for quiet wired headphones during sync
+                if (activeSlots[i].VolumePercent < 50) activeSlots[i].VolumePercent = 50; // keep quiet & comfortable during sync
                 activeSlots[i].MutedForSync = true;
             }
 
-            float[] chirp48k = BuildLogChirp(Sr, ChirpSec, 500.0, 3200.0);
-            float[] confirmBeep = BuildConfirmBeep(Sr);
+            float[] chirp48k = BuildLogChirp(Sr, ChirpSec, 600.0, 2200.0);
 
             Thread feederThread = null;
             Thread micThread = null;
@@ -172,7 +171,7 @@ namespace MultiHeadphone
                 // 5. Analyze the SINGLE continuous recording with normalized matched-filter cross-correlation
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
                 float[] rec12k = HighPass(Downsample(micSamples, micRate, CorrRate));
-                float[] refChirp = HighPass(BuildLogChirp(CorrRate, ChirpSec, 500.0, 3200.0));
+                float[] refChirp = HighPass(BuildLogChirp(CorrRate, ChirpSec, 600.0, 2200.0));
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -244,11 +243,6 @@ namespace MultiHeadphone
                     activeSlots[i].MutedForSync = false;
                     summary.Add(((char)('A' + origIndices[i])) + "=" + d + "ms");
                 }
-
-                // 7. Play ONE simultaneous confirmation beep with the new synced latencies so user hears them locked!
-                Thread.Sleep(120);
-                TriggerChirp(confirmBeep);
-                Thread.Sleep(260);
 
                 res.Success = true;
                 res.Message = "Synced! (" + string.Join(", ", summary.ToArray()) + ")";
@@ -555,7 +549,7 @@ namespace MultiHeadphone
                 double t = (double)i / sr;
                 double phase = 2.0 * Math.PI * f0 * (Math.Pow(k, t) - 1.0) / lnK;
                 double win = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (len - 1)));
-                arr[i] = (float)(0.85 * win * Math.Sin(phase));
+                arr[i] = (float)(0.16 * win * Math.Sin(phase));
             }
             return arr;
         }
