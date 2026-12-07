@@ -1,5 +1,7 @@
 # MultiHeadphone — Sync Audio, Mix Audio & Link Up to 4 Speakers on Windows (AutoSync, Bass/Treble EQ, Zero Delay)
 
+![MultiHeadphone Hero Banner](assets/hero-banner.png)
+
 **MultiHeadphone** is a free, lightweight, open-source Windows 10/11 audio router, splitter, and acoustic synchronizer that lets you **link audio**, **mix audio**, and **auto-sync audio** across **2 to 4 headphones or speakers simultaneously** — wired, AUX, USB DAC, Bluetooth, phone speakers, or virtual speakers — with **ultra-low latency**, **per-device Bass & Treble Equalizer**, **ultrasonic background AutoSync**, and **Left / Right / Mono / Stereo routing**.
 
 > **Keywords:** Windows multi-output audio, dual headphones Windows 11, play audio on 2 Bluetooth speakers at once, sync Bluetooth speaker delay, acoustic AutoSync, ultrasonic audio sync, per-device bass treble equalizer, Marshall MacBook bass EQ, 4 speakers stereo Windows.
@@ -7,6 +9,8 @@
 ---
 
 ## Key Features
+
+![MultiHeadphone Core Capabilities](assets/features-overview.png)
 
 - **Link Audio to 2–4 Devices Simultaneously** — Stream Windows audio at the exact same time to up to 4 output devices (laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or mobile speakers).
 - **1-Click Acoustic AutoSync + Inaudible Background Auto-Sync** — Uses your PC's microphone and near-ultrasonic (`17.8–19.6 kHz`) chirp cross-correlation to measure and eliminate delay between speakers automatically. Keeps re-syncing quietly in the background every 10 minutes **without pausing or stopping your music** and without audible beeps.
