@@ -76,8 +76,8 @@ namespace MultiHeadphone
             }
 
             const double ultraChirpSec = 0.060;
-            const double ultraF0 = 17800.0;
-            const double ultraF1 = 19600.0;
+            const double ultraF0 = 18000.0;
+            const double ultraF1 = 19800.0;
             float[] chirp48k = BuildLogChirp(Sr, ultraChirpSec, ultraF0, ultraF1);
 
             Thread feederThread = null;
@@ -178,10 +178,10 @@ namespace MultiHeadphone
                     return res;
                 }
 
-                // 5. Analyze the SINGLE continuous recording at full micRate with 16.5 kHz high-pass filter
+                // 5. Analyze the SINGLE continuous recording at full micRate with 16.8 kHz high-pass filter
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
-                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16500.0);
-                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, ultraChirpSec, ultraF0, ultraF1), micRate, 16500.0);
+                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16800.0);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, ultraChirpSec, ultraF0, ultraF1), micRate, 16800.0);
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -274,8 +274,9 @@ namespace MultiHeadphone
                 }
                 micRunning = false;
                 feedRunning = false;
-                if (micThread != null) { try { micThread.Join(600); } catch { } }
+                if (micThread != null) { try { micThread.Join(1500); } catch { } }
                 if (feederThread != null) { try { feederThread.Join(600); } catch { } }
+                try { GC.Collect(); GC.WaitForPendingFinalizers(); } catch { }
                 engine.Stop();
                 AudioDevices.RestoreSilencedSessions(silenced);
                 Thread.Sleep(120);
@@ -283,9 +284,8 @@ namespace MultiHeadphone
         }
 
         /// <summary>
-        /// Fast (~2s), noise-immune acoustic alignment WHILE music continues playing uninterrupted.
-        /// Primary pass uses inaudible ultrasonic (17.6-19.6 kHz); automatically falls back to
-        /// high-frequency (13.8-15.8 kHz) if a Bluetooth codec cuts off above 16 kHz.
+        /// Fast (~2s), inaudible ultrasonic acoustic alignment WHILE music continues playing uninterrupted.
+        /// Uses pure 18.0-19.8 kHz ultrasonic sweeps with gentle Hann envelope so it stays completely silent to human ears.
         /// </summary>
         public static AutoSyncResult MeasureLiveFast(AudioEngine engine, List<OutputSlotConfig> slots, Action<string> progress)
         {
@@ -328,70 +328,22 @@ namespace MultiHeadphone
             }
 
             int n = activeSlots.Count;
-            double[] lagPass1;
-            bool[] detPass1;
+            double[] finalLag;
+            bool[] finalDet;
             string err1;
             if (progress != null) progress("Syncing (ultrasonic, music keeps playing)...");
-            MeasureLiveBand(engine, activeSlots, micId, 17600.0, 19600.0, 16200.0, out lagPass1, out detPass1, out err1);
+            MeasureLiveBand(engine, activeSlots, micId, 18000.0, 19800.0, 16800.0, out finalLag, out finalDet, out err1);
             if (!string.IsNullOrEmpty(err1))
             {
                 res.Message = err1;
                 return res;
             }
 
-            bool allPass1 = true;
-            for (int i = 0; i < n; i++)
-                if (!detPass1[i]) { allPass1 = false; break; }
-
-            double[] finalLag = lagPass1;
-            bool[] finalDet = detPass1;
-            string bandLabel = "Ultrasonic";
-
-            if (!allPass1 && engine.IsSharing)
-            {
-                if (progress != null) progress("Syncing (noise-immune high-band pass)...");
-                double[] lagPass2;
-                bool[] detPass2;
-                string err2;
-                MeasureLiveBand(engine, activeSlots, micId, 13800.0, 15800.0, 12500.0, out lagPass2, out detPass2, out err2);
-                if (string.IsNullOrEmpty(err2))
-                {
-                    int cnt2 = 0;
-                    for (int i = 0; i < n; i++) if (detPass2[i]) cnt2++;
-                    if (cnt2 == n)
-                    {
-                        finalLag = lagPass2;
-                        finalDet = detPass2;
-                        bandLabel = "High-Band";
-                    }
-                    else
-                    {
-                        // Bridge any Pass 1 + Pass 2 detections via an overlapping reference slot
-                        int refIdx = -1;
-                        for (int i = 0; i < n; i++)
-                            if (detPass1[i] && detPass2[i]) { refIdx = i; break; }
-                        if (refIdx >= 0)
-                        {
-                            double delta = lagPass1[refIdx] - lagPass2[refIdx];
-                            for (int i = 0; i < n; i++)
-                            {
-                                if (!finalDet[i] && detPass2[i])
-                                {
-                                    finalLag[i] = lagPass2[i] + delta;
-                                    finalDet[i] = true;
-                                }
-                            }
-                            bandLabel = "Dual-Band";
-                        }
-                    }
-                }
-            }
-
             for (int i = 0; i < n; i++)
             {
                 if (!finalDet[i])
                 {
-                    res.Message = "Auto-Sync skipped (could not hear device " + (char)('A' + origIndices[i]) + " over noise).";
+                    res.Message = "Auto-Sync skipped (could not hear ultrasonic sync on device " + (char)('A' + origIndices[i]) + ").";
                     return res;
                 }
             }
@@ -412,7 +364,7 @@ namespace MultiHeadphone
             }
 
             res.Success = true;
-            res.Message = "Synced [" + bandLabel + "]! (" + string.Join(", ", summary.ToArray()) + ")";
+            res.Message = "Synced [Ultrasonic]! (" + string.Join(", ", summary.ToArray()) + ")";
             return res;
         }
 
@@ -426,7 +378,8 @@ namespace MultiHeadphone
 
             const double liveChirpSec = 0.065;
             const int rounds = 3;
-            float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, f0, f1, 0.30);
+            const double chirpAmp = 0.18;
+            float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, f0, f1, chirpAmp);
 
             Thread micThread = null;
             List<float> micSamples = new List<float>(Sr * 4);
@@ -501,7 +454,7 @@ namespace MultiHeadphone
                 }
 
                 float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, hpfHz);
-                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, liveChirpSec, f0, f1, 0.30), micRate, hpfHz);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, liveChirpSec, f0, f1, chirpAmp), micRate, hpfHz);
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -569,7 +522,8 @@ namespace MultiHeadphone
                 for (int i = 0; i < activeSlots.Count; i++)
                     activeSlots[i].LiveChirpActive = false;
                 micRunning = false;
-                if (micThread != null) { try { micThread.Join(500); } catch { } }
+                if (micThread != null) { try { micThread.Join(1500); } catch { } }
+                try { GC.Collect(); GC.WaitForPendingFinalizers(); } catch { }
             }
         }
 
@@ -671,6 +625,7 @@ namespace MultiHeadphone
                 object obj;
                 if (dev.Activate(ref iid, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj) != 0 || obj == null) { err = "Could not open microphone."; return; }
                 client = (IAudioClient)obj;
+                obj = null;
                 if (client.GetMixFormat(out fmt) != 0 || fmt == IntPtr.Zero) { err = "Could not read mic format."; return; }
                 WaveFormatEx wf = (WaveFormatEx)Marshal.PtrToStructure(fmt, typeof(WaveFormatEx));
                 micRate = wf.SamplesPerSec > 0 ? (int)wf.SamplesPerSec : 48000;
@@ -686,6 +641,7 @@ namespace MultiHeadphone
                 Guid iidCap = AudioGuids.IID_IAudioCaptureClient;
                 if (client.GetService(ref iidCap, out obj) != 0 || obj == null) return;
                 cap = (IAudioCaptureClient)obj;
+                obj = null;
 
                 client.Start();
                 micStartTick = Stopwatch.GetTimestamp();
@@ -730,11 +686,12 @@ namespace MultiHeadphone
             finally
             {
                 ready.Set();
-                if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
-                if (cap != null) Marshal.ReleaseComObject(cap);
-                if (client != null) Marshal.ReleaseComObject(client);
-                if (dev != null) Marshal.ReleaseComObject(dev);
-                if (en != null) Marshal.ReleaseComObject(en);
+                if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
+                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                if (cap != null) { try { Marshal.FinalReleaseComObject(cap); } catch { } cap = null; }
+                if (client != null) { try { Marshal.FinalReleaseComObject(client); } catch { } client = null; }
+                if (dev != null) { try { Marshal.FinalReleaseComObject(dev); } catch { } dev = null; }
+                if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } en = null; }
             }
         }
 

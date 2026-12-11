@@ -131,6 +131,7 @@ namespace MultiHeadphone
                 try
                 {
                     TcpListener tl = new TcpListener(IPAddress.Any, p);
+                    try { tl.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
                     tl.Start(64);
                     bound = tl;
                     chosenPort = p;
@@ -234,7 +235,8 @@ namespace MultiHeadphone
 
         public static List<KeyValuePair<string, string>> GetLocalIPv4Addresses()
         {
-            List<KeyValuePair<string, string>> preferred = new List<KeyValuePair<string, string>>();
+            List<KeyValuePair<string, string>> hotspot = new List<KeyValuePair<string, string>>();
+            List<KeyValuePair<string, string>> wifi = new List<KeyValuePair<string, string>>();
             List<KeyValuePair<string, string>> others = new List<KeyValuePair<string, string>>();
             try
             {
@@ -245,9 +247,18 @@ namespace MultiHeadphone
                         ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
 
                     string desc = (ni.Name ?? "") + " " + (ni.Description ?? "");
-                    if (desc.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    bool isWifiDirect = desc.IndexOf("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        desc.IndexOf("Local Area Connection*", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (!isWifiDirect && (
+                        desc.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         desc.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        desc.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        desc.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        desc.IndexOf("Npcap", StringComparison.OrdinalIgnoreCase) >= 0))
+                        continue;
 
                     IPInterfaceProperties props = ni.GetIPProperties();
                     foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
@@ -256,33 +267,46 @@ namespace MultiHeadphone
                         string ip = ua.Address.ToString();
                         if (ip.StartsWith("169.254.") || ip == "127.0.0.1") continue;
 
-                        string label = ni.Name + " - " + ip;
-                        KeyValuePair<string, string> entry = new KeyValuePair<string, string>(label, ip);
-                        bool isWifiOrHotspot = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ||
-                                               desc.IndexOf("Wi-Fi", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                               desc.IndexOf("Local Area Connection*", StringComparison.OrdinalIgnoreCase) >= 0;
-                        if (isWifiOrHotspot) preferred.Add(entry);
-                        else others.Add(entry);
+                        bool isHotspot = ip.StartsWith("192.168.137.") ||
+                                         desc.IndexOf("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                         (desc.IndexOf("Local Area Connection*", StringComparison.OrdinalIgnoreCase) >= 0 && ip.StartsWith("192.168."));
+                        bool isWifi = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ||
+                                      desc.IndexOf("Wi-Fi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                      desc.IndexOf("Wireless", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (isHotspot)
+                        {
+                            hotspot.Add(new KeyValuePair<string, string>("Laptop Hotspot - " + ip, ip));
+                        }
+                        else if (isWifi)
+                        {
+                            wifi.Add(new KeyValuePair<string, string>(ni.Name + " - " + ip, ip));
+                        }
+                        else
+                        {
+                            others.Add(new KeyValuePair<string, string>(ni.Name + " - " + ip, ip));
+                        }
                     }
                 }
             }
             catch { }
 
-            List<KeyValuePair<string, string>> all = new List<KeyValuePair<string, string>>(preferred.Count + others.Count);
-            all.AddRange(preferred);
+            List<KeyValuePair<string, string>> all = new List<KeyValuePair<string, string>>(hotspot.Count + wifi.Count + others.Count);
+            all.AddRange(hotspot);
+            all.AddRange(wifi);
             all.AddRange(others);
             if (all.Count == 0)
                 all.Add(new KeyValuePair<string, string>("Localhost - 127.0.0.1", "127.0.0.1"));
             return all;
         }
 
-        public static bool IsFirewallRuleAllowed(int port)
+        static bool CheckFirewallRulePresent(string ruleName, string requiredToken)
         {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = "netsh.exe";
-                psi.Arguments = "advfirewall firewall show rule name=\"MultiHeadphone Wi-Fi Audio\"";
+                psi.Arguments = "advfirewall firewall show rule name=\"" + ruleName + "\"";
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
@@ -293,8 +317,9 @@ namespace MultiHeadphone
                     p.WaitForExit(3000);
                     if (p.ExitCode != 0 || string.IsNullOrEmpty(output)) return false;
                     bool hasAllow = output.IndexOf("Allow", StringComparison.OrdinalIgnoreCase) >= 0;
-                    bool hasPort = output.IndexOf(port.ToString(), StringComparison.Ordinal) >= 0;
-                    return hasAllow && hasPort;
+                    if (!hasAllow) return false;
+                    if (!string.IsNullOrEmpty(requiredToken) && output.IndexOf(requiredToken, StringComparison.Ordinal) < 0) return false;
+                    return true;
                 }
             }
             catch
@@ -303,14 +328,40 @@ namespace MultiHeadphone
             }
         }
 
+        public static bool IsFirewallRuleAllowed(int port)
+        {
+            return CheckFirewallRulePresent("MultiHeadphone Wi-Fi Audio", port.ToString()) &&
+                   CheckFirewallRulePresent("MultiHeadphone App", null);
+        }
+
         public static bool TryAddFirewallRule(int port, out string error)
         {
             error = null;
             try
             {
+                string exePath = null;
+                try { exePath = typeof(PhoneStreamServer).Assembly.Location; } catch { }
+                if (string.IsNullOrEmpty(exePath))
+                {
+                    try { exePath = Process.GetCurrentProcess().MainModule.FileName; } catch { }
+                }
+
+                StringBuilder cmd = new StringBuilder();
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    cmd.Append("netsh advfirewall firewall delete rule name=all program=\"").Append(exePath).Append("\" >nul 2>&1 & ");
+                }
+                cmd.Append("netsh advfirewall firewall delete rule name=\"MultiHeadphone Wi-Fi Audio\" >nul 2>&1 & ");
+                cmd.Append("netsh advfirewall firewall delete rule name=\"MultiHeadphone App\" >nul 2>&1 & ");
+                cmd.Append("netsh advfirewall firewall add rule name=\"MultiHeadphone Wi-Fi Audio\" dir=in action=allow protocol=TCP localport=").Append(port).Append(" profile=any remoteip=any edge=yes enable=yes");
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    cmd.Append(" && netsh advfirewall firewall add rule name=\"MultiHeadphone App\" dir=in action=allow program=\"").Append(exePath).Append("\" protocol=TCP profile=any remoteip=any edge=yes enable=yes");
+                }
+
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "netsh.exe";
-                psi.Arguments = "advfirewall firewall add rule name=\"MultiHeadphone Wi-Fi Audio\" dir=in action=allow protocol=TCP localport=" + port + " profile=any";
+                psi.FileName = "cmd.exe";
+                psi.Arguments = "/c " + cmd.ToString();
                 psi.Verb = "runas";
                 psi.UseShellExecute = true;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
@@ -415,6 +466,13 @@ namespace MultiHeadphone
                     writerThread.Start(registered);
 
                     ClientReaderLoop(registered);
+                }
+                else if (reqText.StartsWith("GET /favicon.ico", StringComparison.OrdinalIgnoreCase))
+                {
+                    byte[] noContent = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    stream.Write(noContent, 0, noContent.Length);
+                    stream.Flush();
+                    tcp.Close();
                 }
                 else
                 {

@@ -1184,7 +1184,9 @@ namespace MultiHeadphone
                 engine.MicGain = micVolSlider.Value / 100f;
                 engine.MicEchoCancelEnabled = micEchoChk.Checked;
                 engine.StartMicRelay(mItem != null ? mItem.Id : null);
-                SetStatus(Theme.Good, "Live Mic ON - echo cancel active, relaying everywhere");
+                SetStatus(Theme.Good, micEchoChk.Checked
+                    ? "Live Mic ON - clear voice + echo cancel active"
+                    : "Live Mic ON (raw mic)");
             }
             UpdateMicButton();
         }
@@ -1656,6 +1658,7 @@ namespace MultiHeadphone
         void UpdatePhoneCountLabel()
         {
             int c = phoneServer.ConnectedCount;
+            engine.HasRemotePhoneClients = (c > 0);
             if (phonesBtn != null)
             {
                 phonesBtn.Text = "QR Phones (" + c + ")";

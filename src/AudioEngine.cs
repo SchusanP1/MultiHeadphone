@@ -327,8 +327,46 @@ namespace MultiHeadphone
         readonly object micSync = new object();
         public volatile float MicGain = 1.0f;
         public volatile bool MicEchoCancelEnabled = true;
+        public volatile bool HasRemotePhoneClients = false;
+        volatile int activeNonBuiltInSlotCount = 0;
         volatile float micDuckFactor = 1.0f;
-        volatile float speakerMusicEnv = 0f;
+
+        static bool IsLikelyBuiltInSpeaker(OutputSlotConfig slot)
+        {
+            if (slot == null || slot.IsBluetooth || string.IsNullOrEmpty(slot.DeviceName)) return false;
+            string n = slot.DeviceName;
+            if (n.IndexOf("Headphone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Headset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Earphone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Earbud", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Buds", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("USB", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+            return n.IndexOf("Speaker", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("Realtek", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("High Definition", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("Internal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   n.IndexOf("Conexant", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        void UpdateActiveNonBuiltInCount(List<OutputSlotConfig> outputs)
+        {
+            int c = 0;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (outputs != null)
+            {
+                foreach (OutputSlotConfig slot in outputs)
+                {
+                    if (slot == null || string.IsNullOrEmpty(slot.DeviceId)) continue;
+                    if (!seen.Add(slot.DeviceId)) continue;
+                    if (!IsLikelyBuiltInSpeaker(slot)) c++;
+                }
+            }
+            activeNonBuiltInSlotCount = c;
+        }
 
         public bool IsSharing { get { return running && !testing; } }
         public bool IsTesting { get { return running && testing; } }
@@ -366,6 +404,7 @@ namespace MultiHeadphone
                 activeCaptureDeviceId = null;
                 testing = true;
                 running = true;
+                UpdateActiveNonBuiltInCount(outputs);
 
                 HashSet<string> started = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (OutputSlotConfig slot in outputs)
@@ -415,6 +454,7 @@ namespace MultiHeadphone
                     activeCaptureDeviceId = null;
                     testing = false;
                     running = true;
+                    UpdateActiveNonBuiltInCount(outputs);
 
                     uint pidCopy = targetProcessId;
                     sourceThread = new Thread(new ThreadStart(delegate { ProcessLoopbackCaptureLoop(pidCopy); }));
@@ -457,6 +497,7 @@ namespace MultiHeadphone
                 activeCaptureDeviceId = capId;
                 testing = false;
                 running = true;
+                UpdateActiveNonBuiltInCount(outputs);
 
                 EDataFlow flowCopy = sourceFlow;
                 string idCopy = capId;
@@ -517,6 +558,7 @@ namespace MultiHeadphone
                 activeCaptureDeviceId = null;
                 testing = true;
                 running = true;
+                UpdateActiveNonBuiltInCount(outputs);
 
                 sourceThread = new Thread(new ThreadStart(TestGeneratorLoop));
                 sourceThread.IsBackground = true;
@@ -547,6 +589,7 @@ namespace MultiHeadphone
                 running = false;
                 testing = false;
                 activeCaptureDeviceId = null;
+                activeNonBuiltInSlotCount = 0;
 
                 if (sourceThread != null)
                 {
@@ -597,10 +640,11 @@ namespace MultiHeadphone
                 micDuckFactor = 1.0f;
                 if (micRelayThread != null)
                 {
-                    try { micRelayThread.Join(600); } catch { }
+                    try { micRelayThread.Join(2000); } catch { }
                     micRelayThread = null;
                 }
                 micRing = null;
+                try { GC.Collect(); GC.WaitForPendingFinalizers(); } catch { }
             }
         }
 
@@ -966,6 +1010,7 @@ namespace MultiHeadphone
                 hr = dev.Activate(ref iidClient, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj);
                 if (hr != 0 || obj == null) { ReportError("Could not open capture audio client."); return; }
                 client = (IAudioClient)obj;
+                obj = null;
 
                 hr = client.GetMixFormat(out fmt);
                 if (hr != 0 || fmt == IntPtr.Zero) { ReportError("Could not read capture format."); return; }
@@ -989,6 +1034,7 @@ namespace MultiHeadphone
                 hr = client.GetService(ref iidCap, out obj);
                 if (hr != 0 || obj == null) { ReportError("Could not get capture service."); return; }
                 capture = (IAudioCaptureClient)obj;
+                obj = null;
 
                 hr = client.Start();
                 if (hr != 0) { ReportError("Could not start capture."); return; }
@@ -1033,13 +1079,6 @@ namespace MultiHeadphone
                                     if (rawBytes.Length < byteCount) rawBytes = new byte[byteCount];
                                     Marshal.Copy(dataPtr, rawBytes, 0, byteCount);
                                     DecodeToStereoFloat(rawBytes, n, channels, bytesPerSample, isFloat, tmpL, tmpR);
-                                    float blkPeak = 0f;
-                                    for (int pi = 0; pi < n; pi++)
-                                    {
-                                        float ap = Math.Max(Math.Abs(tmpL[pi]), Math.Abs(tmpR[pi]));
-                                        if (ap > blkPeak) blkPeak = ap;
-                                    }
-                                    speakerMusicEnv = speakerMusicEnv * 0.7f + blkPeak * 0.3f;
                                     rb.WriteFrames(tmpL, tmpR, n);
                                 }
                             }
@@ -1061,11 +1100,12 @@ namespace MultiHeadphone
             }
             finally
             {
-                if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
-                if (capture != null) Marshal.ReleaseComObject(capture);
-                if (client != null) Marshal.ReleaseComObject(client);
-                if (dev != null) Marshal.ReleaseComObject(dev);
-                if (en != null) Marshal.ReleaseComObject(en);
+                if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
+                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                if (capture != null) { try { Marshal.FinalReleaseComObject(capture); } catch { } capture = null; }
+                if (client != null) { try { Marshal.FinalReleaseComObject(client); } catch { } client = null; }
+                if (dev != null) { try { Marshal.FinalReleaseComObject(dev); } catch { } dev = null; }
+                if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } en = null; }
                 NativeAudioTiming.LeaveProAudio(mmcss);
             }
         }
@@ -1100,6 +1140,7 @@ namespace MultiHeadphone
                     return;
                 }
                 client = (IAudioClient)obj;
+                obj = null;
 
                 if (client.GetMixFormat(out fmt) != 0 || fmt == IntPtr.Zero)
                 {
@@ -1129,6 +1170,7 @@ namespace MultiHeadphone
                     return;
                 }
                 capture = (IAudioCaptureClient)obj;
+                obj = null;
                 if (client.Start() != 0)
                 {
                     micRunning = false;
@@ -1136,9 +1178,9 @@ namespace MultiHeadphone
                 }
 
                 StereoBiquad micHpf = new StereoBiquad();
-                micHpf.SetHighPass(48000, 130.0, 0.707);
+                micHpf.SetHighPass(48000, 110.0, 0.707);
                 StereoBiquad micLpf = new StereoBiquad();
-                micLpf.SetLowPass(48000, 6000.0, 0.707);
+                micLpf.SetLowPass(48000, 7200.0, 0.707);
 
                 // 4+4 all-pass Hilbert phase splitter for +5 Hz anti-feedback shift
                 double[] hilbA = new double[] { 0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737 };
@@ -1149,14 +1191,17 @@ namespace MultiHeadphone
                 double shiftPhase = 0.0;
                 const double shiftStep = 2.0 * Math.PI * 5.0 / 48000.0;
 
-                // 256 ms circular echo-reference energy history (1 bin per ms = 48 samples)
-                float[] refHist = new float[256];
+                // 512 ms circular echo-reference energy history (1 bin per ms = 48 samples)
+                float[] refHist = new float[512];
                 int refIdx = 0;
                 int subSample = 0;
-                float micInEnv = 0f;
-                float micOutEnv = 0f;
-                float gateGain = 1f;
-                float duck = 1f;
+                int holdSamples = 0;
+                float preAgcInEnv = 0f;
+                float preAgcOutEnv = 0f;
+                float agcEnv = 0.12f;
+                float agcGain = 2.0f;
+                float gateGain = 1.0f;
+                float duck = 1.0f;
 
                 float[] tmpL = new float[8192];
                 float[] tmpR = new float[8192];
@@ -1248,8 +1293,8 @@ namespace MultiHeadphone
                                         {
                                             micLpf.Process(ref l, ref r);
                                             float absIn = l < 0f ? -l : l;
-                                            if (absIn > micInEnv) micInEnv = micInEnv * 0.85f + absIn * 0.15f;
-                                            else micInEnv = micInEnv * 0.996f + absIn * 0.004f;
+                                            if (absIn > preAgcInEnv) preAgcInEnv = preAgcInEnv * 0.85f + absIn * 0.15f;
+                                            else preAgcInEnv = preAgcInEnv * 0.996f + absIn * 0.004f;
 
                                             // Hilbert +5 Hz anti-feedback shift
                                             double xi = l;
@@ -1274,36 +1319,49 @@ namespace MultiHeadphone
                                             if (subSample >= 48)
                                             {
                                                 subSample = 0;
-                                                refIdx = (refIdx + 1) & 255;
-                                                refHist[refIdx] = Math.Max(speakerMusicEnv * 0.7f, micOutEnv);
+                                                refIdx = (refIdx + 1) & 511;
+                                                refHist[refIdx] = preAgcOutEnv;
                                             }
 
                                             float delayedRef = 0f;
-                                            for (int k = 30; k <= 220; k += 4)
+                                            for (int k = 110; k <= 480; k += 4)
                                             {
-                                                float h = refHist[(refIdx - k) & 255];
+                                                float h = refHist[(refIdx - k) & 511];
                                                 if (h > delayedRef) delayedRef = h;
                                             }
 
-                                            float thresh = Math.Max(0.014f, delayedRef * 1.40f);
-                                            bool speaking = (micInEnv > thresh);
-                                            gateGain = speaking ? (gateGain * 0.95f + 0.05f) : (gateGain * 0.9994f);
-                                            duck = speaking ? (duck * 0.995f + 0.45f * 0.005f) : (duck * 0.99985f + 1.0f * 0.00015f);
+                                            float echoThresh = Math.Max(0.0035f, delayedRef * 0.45f);
+                                            if (preAgcInEnv > echoThresh) holdSamples = 6720;
+                                            else if (holdSamples > 0) holdSamples--;
+                                            bool speaking = (preAgcInEnv > echoThresh) || (holdSamples > 0);
+
+                                            gateGain = speaking ? (gateGain * 0.90f + 1.0f * 0.10f) : (gateGain * 0.9978f + 0.06f * 0.0022f);
+                                            duck = speaking ? (duck * 0.994f + 0.55f * 0.006f) : (duck * 0.99985f + 1.0f * 0.00015f);
                                             micDuckFactor = duck;
 
-                                            float clean = (float)shifted * gateGain;
-                                            float absOut = clean < 0f ? -clean : clean;
-                                            if (absOut > micOutEnv) micOutEnv = micOutEnv * 0.85f + absOut * 0.15f;
-                                            else micOutEnv = micOutEnv * 0.997f + absOut * 0.003f;
+                                            float preAgcOut = (float)shifted * gateGain;
+                                            float absOut = preAgcOut < 0f ? -preAgcOut : preAgcOut;
+                                            if (absOut > preAgcOutEnv) preAgcOutEnv = preAgcOutEnv * 0.85f + absOut * 0.15f;
+                                            else preAgcOutEnv = preAgcOutEnv * 0.997f + absOut * 0.003f;
 
+                                            if (preAgcInEnv > 0.004f)
+                                            {
+                                                if (preAgcInEnv > agcEnv) agcEnv = agcEnv * 0.995f + preAgcInEnv * 0.005f;
+                                                else agcEnv = agcEnv * 0.9999f + preAgcInEnv * 0.0001f;
+                                                float targetAgc = Math.Max(1.0f, Math.Min(3.6f, 0.38f / Math.Max(0.03f, agcEnv)));
+                                                agcGain = agcGain * 0.999f + targetAgc * 0.001f;
+                                            }
+
+                                            float clean = SoftLimit(preAgcOut * agcGain);
                                             procL[i] = clean;
                                             procR[i] = clean;
                                         }
                                         else
                                         {
                                             micDuckFactor = 1.0f;
-                                            procL[i] = l;
-                                            procR[i] = r;
+                                            float clean = SoftLimit(l * 2.0f);
+                                            procL[i] = clean;
+                                            procR[i] = clean;
                                         }
                                     }
                                     if (procCount > 0) rb.WriteFrames(procL, procR, procCount);
@@ -1328,11 +1386,12 @@ namespace MultiHeadphone
             finally
             {
                 micRunning = false;
-                if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
-                if (capture != null) Marshal.ReleaseComObject(capture);
-                if (client != null) Marshal.ReleaseComObject(client);
-                if (dev != null) Marshal.ReleaseComObject(dev);
-                if (en != null) Marshal.ReleaseComObject(en);
+                if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
+                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                if (capture != null) { try { Marshal.FinalReleaseComObject(capture); } catch { } capture = null; }
+                if (client != null) { try { Marshal.FinalReleaseComObject(client); } catch { } client = null; }
+                if (dev != null) { try { Marshal.FinalReleaseComObject(dev); } catch { } dev = null; }
+                if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } en = null; }
                 NativeAudioTiming.LeaveProAudio(mmcss);
             }
         }
@@ -1490,7 +1549,7 @@ namespace MultiHeadphone
                                         slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
                                         Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
                                     }
-                                    float sGain = Math.Max(0.55f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
+                                    float sGain = Math.Max(0.45f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
                                     int sOff = 0;
                                     for (int i = 0; i < nSilent; i++)
                                     {
@@ -1500,7 +1559,7 @@ namespace MultiHeadphone
                                             int cIdx = (int)slot.LiveChirpPos;
                                             if (cIdx < silentChirp.Length)
                                             {
-                                                cVal = silentChirp[cIdx] * 1.15f * sGain;
+                                                cVal = silentChirp[cIdx] * 0.85f * sGain;
                                                 if (cVal > 1f) cVal = 1f; else if (cVal < -1f) cVal = -1f;
                                                 slot.LiveChirpPos += stepSilent;
                                             }
@@ -1541,7 +1600,9 @@ namespace MultiHeadphone
                                     int needBytesMic = nm * wf.BlockAlign;
                                     if (outBytes.Length < needBytesMic) outBytes = new byte[needBytesMic];
                                     float sGain = Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain;
-                                    float mg = Math.Max(0f, Math.Min(1.5f, MicGain));
+                                    bool suppressLocalMic = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) && (HasRemotePhoneClients || activeNonBuiltInSlotCount > 0);
+                                    float localMicScale = suppressLocalMic ? 0.0f : (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) ? 0.35f : 1.0f);
+                                    float mg = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScale;
                                     int mOff = 0;
                                     for (int i = 0; i < nm; i++)
                                     {
@@ -1775,7 +1836,9 @@ namespace MultiHeadphone
                                 micLocked = true;
                             }
                             micStepPlay = micRateRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.4))));
-                            micGainPlay = Math.Max(0f, Math.Min(1.5f, MicGain));
+                            bool suppressLocalMicPlay = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) && (HasRemotePhoneClients || activeNonBuiltInSlotCount > 0);
+                            float localMicScalePlay = suppressLocalMicPlay ? 0.0f : (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) ? 0.35f : 1.0f);
+                            micGainPlay = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScalePlay;
                         }
                         else
                         {
@@ -1894,7 +1957,7 @@ namespace MultiHeadphone
                                 int cIdx = (int)slot.LiveChirpPos;
                                 if (cIdx < liveChirp.Length)
                                 {
-                                    float cVal = liveChirp[cIdx] * 1.15f * Math.Max(0.55f, gain);
+                                    float cVal = liveChirp[cIdx] * 0.85f * Math.Max(0.45f, gain);
                                     oL += cVal;
                                     oR += cVal;
                                     slot.LiveChirpPos += liveChirpStep;

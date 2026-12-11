@@ -1,6 +1,7 @@
 // MultiHeadphone - QR Code & Multi-Phone Wi-Fi Audio manager dialog (C# 5 compatible).
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Net.NetworkInformation;
 using System.Text;
@@ -14,7 +15,9 @@ namespace MultiHeadphone
         readonly PhoneStreamServer server;
         readonly Action settingsChanged;
 
+        Label hdr;
         ComboBox adapterCombo;
+        Panel qrCard;
         PictureBox qrBox;
         Label urlLbl;
         ActionButton copyBtn;
@@ -23,16 +26,21 @@ namespace MultiHeadphone
         ActionButton syncOneBtn;
         ActionButton syncAllBtn;
         List<PhoneClientInfo> displayedClients = new List<PhoneClientInfo>();
+        Label eqLbl;
         ComboBox eqCombo;
+        Label bufLbl;
         ComboBox bufCombo;
+        Label offLbl;
         DarkSlider offsetSlider;
         Label offsetValLbl;
         ActionButton firewallBtn;
+        ActionButton hotspotBtn;
         Label noteLbl;
         System.Windows.Forms.Timer refreshTimer;
         bool suppressEvents;
         string lastAdapterSig = "";
         string activeIp = "";
+        bool hadHotspotIp;
 
         sealed class AdapterChoice
         {
@@ -50,11 +58,13 @@ namespace MultiHeadphone
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
             Font = Theme.Font(9.25f, FontStyle.Regular);
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            MinimizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
+            MinimumSize = new Size(420, 560);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(440, 666);
+            ClientSize = new Size(480, 690);
+            DoubleBuffered = true;
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
 
@@ -77,33 +87,26 @@ namespace MultiHeadphone
 
         void BuildLayout()
         {
-            const int pad = 18;
-            int innerW = ClientSize.Width - pad * 2;
-
-            Label hdr = new Label();
-            hdr.Text = "NETWORK / WI-FI ADAPTER (SAME QR FOR ALL PHONES)";
+            hdr = new Label();
+            hdr.Text = "NETWORK / WI-FI / HOTSPOT (SAME QR FOR ALL PHONES)";
             hdr.AutoSize = true;
             hdr.ForeColor = Theme.Muted;
             hdr.BackColor = Theme.Bg;
             hdr.Font = Theme.Font(8.25f, FontStyle.Bold);
-            hdr.Location = new Point(pad, 14);
 
             adapterCombo = new ComboBox();
             adapterCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             adapterCombo.BackColor = Theme.WindowBg;
             adapterCombo.ForeColor = Theme.Text;
             adapterCombo.Font = Theme.Font(9.25f, FontStyle.Regular);
-            adapterCombo.Bounds = new Rectangle(pad, 36, innerW, 28);
             adapterCombo.SelectedIndexChanged += delegate { UpdateQr(); };
 
-            Panel qrCard = new Panel();
+            qrCard = new Panel();
             qrCard.BackColor = Color.White;
-            qrCard.Bounds = new Rectangle((ClientSize.Width - 220) / 2, 74, 220, 220);
 
             qrBox = new PictureBox();
             qrBox.SizeMode = PictureBoxSizeMode.Zoom;
             qrBox.BackColor = Color.White;
-            qrBox.Bounds = new Rectangle(6, 6, 208, 208);
             qrCard.Controls.Add(qrBox);
 
             urlLbl = new Label();
@@ -112,7 +115,6 @@ namespace MultiHeadphone
             urlLbl.ForeColor = Theme.Accent;
             urlLbl.BackColor = Theme.Bg;
             urlLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
-            urlLbl.Bounds = new Rectangle(pad, 304, innerW - 96, 26);
 
             copyBtn = new ActionButton();
             copyBtn.Text = "Copy Link";
@@ -122,7 +124,6 @@ namespace MultiHeadphone
             copyBtn.BorderColor = Theme.CardBorder;
             copyBtn.Radius = 2;
             copyBtn.FontSize = 8.75f;
-            copyBtn.Bounds = new Rectangle(pad + innerW - 88, 303, 88, 28);
             copyBtn.Click += delegate
             {
                 if (!string.IsNullOrEmpty(urlLbl.Text))
@@ -142,16 +143,13 @@ namespace MultiHeadphone
             countLbl.ForeColor = Theme.Good;
             countLbl.BackColor = Theme.Bg;
             countLbl.Font = Theme.Font(9.0f, FontStyle.Bold);
-            countLbl.Bounds = new Rectangle(pad, 338, innerW, 22);
 
             clientsList = new ListBox();
             clientsList.BackColor = Theme.Card;
             clientsList.ForeColor = Theme.Text;
             clientsList.BorderStyle = BorderStyle.FixedSingle;
             clientsList.Font = Theme.Font(8.75f, FontStyle.Regular);
-            clientsList.Bounds = new Rectangle(pad, 364, innerW, 74);
 
-            int halfBtn = (innerW - 8) / 2;
             syncOneBtn = new ActionButton();
             syncOneBtn.Text = "Sync Selected";
             syncOneBtn.FillColor = Theme.InputBg;
@@ -161,7 +159,6 @@ namespace MultiHeadphone
             syncOneBtn.Radius = 2;
             syncOneBtn.FontSize = 8.75f;
             syncOneBtn.TextStyle = FontStyle.Bold;
-            syncOneBtn.Bounds = new Rectangle(pad, 444, halfBtn, 28);
             syncOneBtn.Click += delegate
             {
                 int idx = clientsList.SelectedIndex;
@@ -188,7 +185,6 @@ namespace MultiHeadphone
             syncAllBtn.Radius = 2;
             syncAllBtn.FontSize = 8.75f;
             syncAllBtn.TextStyle = FontStyle.Bold;
-            syncAllBtn.Bounds = new Rectangle(pad + halfBtn + 8, 444, innerW - halfBtn - 8, 28);
             syncAllBtn.Click += delegate
             {
                 server.TriggerClientResync(null);
@@ -197,19 +193,17 @@ namespace MultiHeadphone
             };
 
             // Default Phone EQ
-            Label eqLbl = new Label();
+            eqLbl = new Label();
             eqLbl.Text = "Default Phone EQ";
             eqLbl.ForeColor = Theme.Muted;
             eqLbl.BackColor = Theme.Bg;
             eqLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            eqLbl.Bounds = new Rectangle(pad, 488, 126, 22);
 
             eqCombo = new ComboBox();
             eqCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             eqCombo.BackColor = Theme.WindowBg;
             eqCombo.ForeColor = Theme.Text;
             eqCombo.Font = Theme.Font(9.0f, FontStyle.Regular);
-            eqCombo.Bounds = new Rectangle(pad + 132, 484, innerW - 132, 28);
             eqCombo.Items.AddRange(new object[]
             {
                 "Normal",
@@ -222,19 +216,17 @@ namespace MultiHeadphone
             });
 
             // Wi-Fi Buffer
-            Label bufLbl = new Label();
+            bufLbl = new Label();
             bufLbl.Text = "Wi-Fi Buffer";
             bufLbl.ForeColor = Theme.Muted;
             bufLbl.BackColor = Theme.Bg;
             bufLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            bufLbl.Bounds = new Rectangle(pad, 524, 126, 22);
 
             bufCombo = new ComboBox();
             bufCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             bufCombo.BackColor = Theme.WindowBg;
             bufCombo.ForeColor = Theme.Text;
             bufCombo.Font = Theme.Font(9.0f, FontStyle.Regular);
-            bufCombo.Bounds = new Rectangle(pad + 132, 520, innerW - 132, 28);
             bufCombo.Items.AddRange(new object[]
             {
                 "140 ms (Fast LAN)",
@@ -243,24 +235,21 @@ namespace MultiHeadphone
             });
 
             // Phone Sync Offset
-            Label offLbl = new Label();
+            offLbl = new Label();
             offLbl.Text = "Phone Sync Offset";
             offLbl.ForeColor = Theme.Muted;
             offLbl.BackColor = Theme.Bg;
             offLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            offLbl.Bounds = new Rectangle(pad, 560, 126, 22);
 
             offsetValLbl = new Label();
             offsetValLbl.TextAlign = ContentAlignment.MiddleRight;
             offsetValLbl.ForeColor = Theme.Text;
             offsetValLbl.BackColor = Theme.Bg;
             offsetValLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            offsetValLbl.Bounds = new Rectangle(pad + innerW - 64, 558, 64, 22);
 
             offsetSlider = new DarkSlider();
             offsetSlider.Minimum = -200;
             offsetSlider.Maximum = 200;
-            offsetSlider.Bounds = new Rectangle(pad + 132, 558, innerW - 200, 22);
 
             suppressEvents = true;
             int eqIdx = Math.Max(0, Math.Min(eqCombo.Items.Count - 1, server.DefaultToneMode));
@@ -312,7 +301,6 @@ namespace MultiHeadphone
             firewallBtn.BorderColor = Theme.CardBorder;
             firewallBtn.Radius = 2;
             firewallBtn.FontSize = 8.75f;
-            firewallBtn.Bounds = new Rectangle(pad, 594, 168, 28);
             firewallBtn.Click += delegate
             {
                 string err;
@@ -320,7 +308,7 @@ namespace MultiHeadphone
                 {
                     SetFirewallAllowedUi(true);
                     noteLbl.ForeColor = Theme.Good;
-                    noteLbl.Text = "Firewall allowed for TCP port " + server.Port + " (all routers/subnets).";
+                    noteLbl.Text = "Firewall allowed for all Wi-Fi networks, routers, and Hotspot.";
                 }
                 else
                 {
@@ -330,13 +318,36 @@ namespace MultiHeadphone
                 }
             };
 
+            hotspotBtn = new ActionButton();
+            hotspotBtn.Text = "Laptop Hotspot";
+            hotspotBtn.FillColor = Theme.InputBg;
+            hotspotBtn.HoverColor = Theme.InputHover;
+            hotspotBtn.TextColor = Theme.Accent;
+            hotspotBtn.BorderColor = Theme.CardBorder;
+            hotspotBtn.Radius = 2;
+            hotspotBtn.FontSize = 8.75f;
+            hotspotBtn.Click += delegate
+            {
+                try
+                {
+                    Process.Start("ms-settings:network-mobilehotspot");
+                    noteLbl.ForeColor = Theme.Good;
+                    noteLbl.Text = "Turn ON Mobile Hotspot, then phones can scan this QR directly!";
+                }
+                catch
+                {
+                    noteLbl.ForeColor = Theme.Warn;
+                    noteLbl.Text = "Open Windows Settings -> Network -> Mobile Hotspot to share from this PC.";
+                }
+            };
+
             noteLbl = new Label();
             noteLbl.AutoSize = false;
+            noteLbl.AutoEllipsis = true;
             noteLbl.ForeColor = Theme.Muted;
             noteLbl.BackColor = Theme.Bg;
             noteLbl.Font = Theme.Font(8.25f, FontStyle.Regular);
-            noteLbl.Text = "Same QR works for 20+ phones. Auto-syncs in <250ms on connect.";
-            noteLbl.Bounds = new Rectangle(pad, 630, innerW, 24);
+            noteLbl.Text = "Works on any Wi-Fi or Laptop Hotspot (click Allow Firewall once).";
 
             Controls.AddRange(new Control[]
             {
@@ -345,8 +356,73 @@ namespace MultiHeadphone
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
                 offLbl, offsetSlider, offsetValLbl,
-                firewallBtn, noteLbl
+                firewallBtn, hotspotBtn, noteLbl
             });
+
+            LayoutControls();
+        }
+
+        void LayoutControls()
+        {
+            if (qrCard == null || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+
+            const int pad = 18;
+            int innerW = Math.Max(320, ClientSize.Width - pad * 2);
+
+            hdr.Location = new Point(pad, 12);
+            adapterCombo.Bounds = new Rectangle(pad, 32, innerW, 28);
+
+            // Fixed space: top 64px + url/count/sync/settings/buttons/note = 270px below QR+list -> 334px total
+            int availFlex = Math.Max(214, ClientSize.Height - 334);
+            int qrSide = Math.Max(150, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.72)));
+            if (availFlex - qrSide < 64) qrSide = Math.Max(150, availFlex - 64);
+            int listH = Math.Max(64, availFlex - qrSide);
+
+            int y = 66;
+            qrCard.Bounds = new Rectangle((ClientSize.Width - qrSide) / 2, y, qrSide, qrSide);
+            qrBox.Bounds = new Rectangle(6, 6, Math.Max(32, qrSide - 12), Math.Max(32, qrSide - 12));
+            y += qrSide + 8;
+
+            urlLbl.Bounds = new Rectangle(pad, y, innerW - 96, 26);
+            copyBtn.Bounds = new Rectangle(pad + innerW - 88, y - 1, 88, 28);
+            y += 32;
+
+            countLbl.Bounds = new Rectangle(pad, y, innerW, 20);
+            y += 24;
+
+            clientsList.Bounds = new Rectangle(pad, y, innerW, listH);
+            y += listH + 8;
+
+            int halfBtn = (innerW - 8) / 2;
+            syncOneBtn.Bounds = new Rectangle(pad, y, halfBtn, 28);
+            syncAllBtn.Bounds = new Rectangle(pad + halfBtn + 8, y, innerW - halfBtn - 8, 28);
+            y += 36;
+
+            eqLbl.Bounds = new Rectangle(pad, y + 4, 126, 20);
+            eqCombo.Bounds = new Rectangle(pad + 132, y, innerW - 132, 26);
+            y += 32;
+
+            bufLbl.Bounds = new Rectangle(pad, y + 4, 126, 20);
+            bufCombo.Bounds = new Rectangle(pad + 132, y, innerW - 132, 26);
+            y += 32;
+
+            offLbl.Bounds = new Rectangle(pad, y + 2, 126, 20);
+            offsetValLbl.Bounds = new Rectangle(pad + innerW - 64, y, 64, 22);
+            offsetSlider.Bounds = new Rectangle(pad + 132, y, innerW - 200, 22);
+            y += 30;
+
+            int fwW = Math.Min(196, (innerW - 8) * 58 / 100);
+            firewallBtn.Bounds = new Rectangle(pad, y, fwW, 28);
+            hotspotBtn.Bounds = new Rectangle(pad + fwW + 8, y, Math.Max(110, innerW - fwW - 8), 28);
+            y += 34;
+
+            noteLbl.Bounds = new Rectangle(pad, y, innerW, 22);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutControls();
         }
 
         void OnNetworkChanged(object sender, EventArgs e)
@@ -368,7 +444,10 @@ namespace MultiHeadphone
             {
                 PopulateAdaptersFromList(ips, sig);
                 noteLbl.ForeColor = Theme.Good;
-                noteLbl.Text = "Wi-Fi changed - QR code updated automatically!";
+                if (!string.IsNullOrEmpty(activeIp) && activeIp.StartsWith("192.168.137.", StringComparison.Ordinal))
+                    noteLbl.Text = "Laptop Hotspot active - QR updated automatically!";
+                else
+                    noteLbl.Text = "Wi-Fi changed - QR code updated automatically!";
             }
         }
 
@@ -392,19 +471,31 @@ namespace MultiHeadphone
             suppressEvents = true;
             adapterCombo.Items.Clear();
             int keepIdx = -1;
+            int hotspotIdx = -1;
             foreach (KeyValuePair<string, string> kv in ips)
             {
                 AdapterChoice ac = new AdapterChoice();
                 ac.Label = kv.Key;
                 ac.Ip = kv.Value;
                 int idx = adapterCombo.Items.Add(ac);
+                if (hotspotIdx < 0 && ac.Ip.StartsWith("192.168.137.", StringComparison.Ordinal))
+                    hotspotIdx = idx;
                 if (!string.IsNullOrEmpty(activeIp) && string.Equals(ac.Ip, activeIp, StringComparison.Ordinal))
                     keepIdx = idx;
             }
             suppressEvents = false;
+
+            bool newlyActivatedHotspot = (hotspotIdx >= 0 && !hadHotspotIp);
+            hadHotspotIp = (hotspotIdx >= 0);
+
             if (adapterCombo.Items.Count > 0)
             {
-                adapterCombo.SelectedIndex = (keepIdx >= 0) ? keepIdx : 0;
+                if (newlyActivatedHotspot)
+                    adapterCombo.SelectedIndex = hotspotIdx;
+                else if (keepIdx >= 0)
+                    adapterCombo.SelectedIndex = keepIdx;
+                else
+                    adapterCombo.SelectedIndex = 0;
                 UpdateQr();
             }
         }
@@ -419,7 +510,7 @@ namespace MultiHeadphone
             try
             {
                 Image old = qrBox.Image;
-                qrBox.Image = QrCode.RenderBitmap(url, 7, 4);
+                qrBox.Image = QrCode.RenderBitmap(url, 10, 4);
                 if (old != null) old.Dispose();
             }
             catch (Exception ex)
