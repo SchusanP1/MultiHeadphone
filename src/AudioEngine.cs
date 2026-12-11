@@ -356,7 +356,14 @@ namespace MultiHeadphone
                 n.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 n.IndexOf("Buds", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 n.IndexOf("USB", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                n.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0)
+                n.IndexOf("HDMI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Virtual", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("spacedesk", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("VB-Audio", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Cable", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Remote", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Cast", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                n.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0)
                 return false;
             return n.IndexOf("Speaker", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    n.IndexOf("Realtek", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -779,12 +786,13 @@ namespace MultiHeadphone
                     uint padding;
                     if (client.GetCurrentPadding(out padding) != 0) break;
                     uint avail = bufferFrameCount > padding ? (bufferFrameCount - padding) : 0;
-                    if (avail < (uint)Math.Max(128, outRate / 100)) { Thread.Sleep(4); continue; }
+                    if (avail == 0) { Thread.Sleep(2); continue; }
 
                     double ratio = (double)PhoneMicRing.SampleRate / outRate;
                     double target = PhoneMicRing.WritePosition - (PhoneMicRing.SampleRate * 0.095);
                     double maxPos = PhoneMicRing.WritePosition - (avail * ratio) - 16.0;
                     if (target > maxPos) target = maxPos;
+                    if (target < 0.0) target = 0.0;
                     if (!lockedPos || Math.Abs(target - readPos) > PhoneMicRing.SampleRate * 0.180)
                     {
                         readPos = target;
@@ -1425,9 +1433,20 @@ namespace MultiHeadphone
                 string targetId = !string.IsNullOrEmpty(deviceId) ? deviceId : AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
                 if (string.IsNullOrEmpty(targetId) || en.GetDevice(targetId, out dev) != 0 || dev == null)
                 {
-                    ReportError("Live Mic: no active microphone found.");
-                    micRunning = false;
-                    return;
+                    if (!string.IsNullOrEmpty(deviceId))
+                    {
+                        string defCap = AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
+                        if (!string.IsNullOrEmpty(defCap) && !string.Equals(defCap, targetId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (en.GetDevice(defCap, out dev) != 0) dev = null;
+                        }
+                    }
+                    if (dev == null)
+                    {
+                        ReportError("Live Mic: no active microphone found.");
+                        micRunning = false;
+                        return;
+                    }
                 }
 
                 Guid iidClient = AudioGuids.IID_IAudioClient;
@@ -1830,7 +1849,7 @@ namespace MultiHeadphone
 
                     bool stale = !testing && (rb.SecondsSinceLastWrite > 0.075);
                     StereoRingBuffer micRb = ActiveMicRing;
-                    bool micActiveNow = !testing && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
+                    bool micActiveNow = !testing && micRb != null && micRb.SecondsSinceLastWrite < 0.35 && micRb.WritePosition >= 1600;
                     StereoRingBuffer pMicRb = PhoneMicRing;
                     bool phoneMicActiveNow = !testing && pMicRb != null && pMicRb.SecondsSinceLastWrite < 0.45 && pMicRb.WritePosition >= 1600;
                     if (string.Equals(slot.DeviceId, activeCaptureDeviceId, StringComparison.OrdinalIgnoreCase))
@@ -1896,11 +1915,11 @@ namespace MultiHeadphone
                             if (micActiveNow)
                             {
                                 double micRateRatio = (double)micRb.SampleRate / outRate;
-                                double micBase = micRb.SampleRate * 0.030;
-                                double micTarget = micRb.EstimatedWritePositionNow + (padding * micRateRatio) - micBase;
+                                double micTarget = micRb.WritePosition - (micRb.SampleRate * 0.055);
                                 double micMax = micRb.WritePosition - (avail * micRateRatio) - 16.0;
                                 if (micTarget > micMax) micTarget = micMax;
-                                if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.060)
+                                if (micTarget < 0.0) micTarget = 0.0;
+                                if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.150)
                                 {
                                     micReadPos = micTarget;
                                     micLocked = true;
@@ -1916,6 +1935,7 @@ namespace MultiHeadphone
                                 double pTarget = pMicRb.WritePosition - (pMicRb.SampleRate * 0.095);
                                 double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
                                 if (pTarget > pMax) pTarget = pMax;
+                                if (pTarget < 0.0) pTarget = 0.0;
                                 if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.180)
                                 {
                                     phoneMicReadPos = pTarget;
@@ -2176,10 +2196,11 @@ namespace MultiHeadphone
                         if (micActiveNow)
                         {
                             double micRateRatio = (double)micRb.SampleRate / outRate;
-                            double micTarget = micRb.EstimatedWritePositionNow + (padding * micRateRatio) - micRb.SampleRate * 0.030;
+                            double micTarget = micRb.WritePosition - (micRb.SampleRate * 0.055);
                             double micMax = micRb.WritePosition - (avail * micRateRatio) - 16.0;
                             if (micTarget > micMax) micTarget = micMax;
-                            if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.060)
+                            if (micTarget < 0.0) micTarget = 0.0;
+                            if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.150)
                             {
                                 micReadPos = micTarget;
                                 micLocked = true;
@@ -2201,6 +2222,7 @@ namespace MultiHeadphone
                             double pTarget = pMicRb.WritePosition - (pMicRb.SampleRate * 0.095);
                             double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
                             if (pTarget > pMax) pTarget = pMax;
+                            if (pTarget < 0.0) pTarget = 0.0;
                             if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.180)
                             {
                                 phoneMicReadPos = pTarget;

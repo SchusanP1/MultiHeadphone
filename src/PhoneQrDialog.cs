@@ -16,6 +16,7 @@ namespace MultiHeadphone
         readonly Action settingsChanged;
 
         Label hdr;
+        ActionButton qrPowerBtn;
         ComboBox adapterCombo;
         Label keyLbl;
         TextBox keywordBox;
@@ -23,6 +24,7 @@ namespace MultiHeadphone
         CheckBox safeHttpsChk;
         Panel qrCard;
         PictureBox qrBox;
+        Label qrOffLbl;
         Label urlLbl;
         ActionButton copyBtn;
         Label countLbl;
@@ -42,6 +44,7 @@ namespace MultiHeadphone
         Label offsetValLbl;
         ActionButton firewallBtn;
         ActionButton hotspotBtn;
+        ActionButton disconnectAllBtn;
         CheckBox allowPhoneMicChk;
         Label noteLbl;
         System.Windows.Forms.Timer refreshTimer;
@@ -71,20 +74,22 @@ namespace MultiHeadphone
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            MinimumSize = new Size(440, 650);
+            MinimumSize = new Size(470, 700);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(490, 740);
+            ClientSize = new Size(530, 790);
             DoubleBuffered = true;
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
 
             BuildLayout();
             PopulateAdapters();
+            UpdateQrPowerUi();
             RefreshClients();
             UpdateFirewallButtonState();
 
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
             server.SafeHttpsChanged += OnSafeHttpsChanged;
+            server.ServerStateChanged += OnServerStateChanged;
 
             refreshTimer = new System.Windows.Forms.Timer();
             refreshTimer.Interval = 350;
@@ -101,10 +106,31 @@ namespace MultiHeadphone
         {
             hdr = new Label();
             hdr.Text = "NETWORK / WI-FI / HOTSPOT (SAME QR FOR ALL PHONES)";
-            hdr.AutoSize = true;
+            hdr.AutoSize = false;
+            hdr.AutoEllipsis = true;
+            hdr.TextAlign = ContentAlignment.MiddleLeft;
             hdr.ForeColor = Theme.Muted;
             hdr.BackColor = Theme.Bg;
             hdr.Font = Theme.Font(8.25f, FontStyle.Bold);
+
+            qrPowerBtn = new ActionButton();
+            qrPowerBtn.Text = server.IsRunning ? "QR: ON" : "QR: OFF";
+            qrPowerBtn.Radius = 2;
+            qrPowerBtn.FontSize = 8.25f;
+            qrPowerBtn.TextStyle = FontStyle.Bold;
+            qrPowerBtn.Click += delegate
+            {
+                bool targetOn = !server.IsRunning;
+                server.SetQrEnabled(targetOn);
+                UpdateQrPowerUi();
+                UpdateQr();
+                RefreshClients();
+                if (settingsChanged != null) settingsChanged();
+                noteLbl.ForeColor = server.IsRunning ? Theme.Good : Theme.Warn;
+                noteLbl.Text = server.IsRunning
+                    ? "QR Phone sharing turned ON - phones can scan to connect."
+                    : "QR Phone sharing turned OFF (server stopped & phones disconnected).";
+            };
 
             adapterCombo = new ComboBox();
             adapterCombo.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -186,6 +212,16 @@ namespace MultiHeadphone
             qrBox.BackColor = Color.White;
             qrCard.Controls.Add(qrBox);
 
+            qrOffLbl = new Label();
+            qrOffLbl.Dock = DockStyle.Fill;
+            qrOffLbl.Text = "QR Code is OFF\r\nClick 'QR: OFF' at the top to enable";
+            qrOffLbl.TextAlign = ContentAlignment.MiddleCenter;
+            qrOffLbl.ForeColor = Theme.Muted;
+            qrOffLbl.BackColor = Theme.Card;
+            qrOffLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
+            qrOffLbl.Visible = false;
+            qrCard.Controls.Add(qrOffLbl);
+
             urlLbl = new Label();
             urlLbl.AutoSize = false;
             urlLbl.TextAlign = ContentAlignment.MiddleLeft;
@@ -250,7 +286,7 @@ namespace MultiHeadphone
             clientsList.BorderStyle = BorderStyle.FixedSingle;
             clientsList.Font = Theme.Font(8.75f, FontStyle.Regular);
             clientsList.DrawMode = DrawMode.OwnerDrawFixed;
-            clientsList.ItemHeight = 24;
+            clientsList.ItemHeight = 30;
             clientsList.DrawItem += DrawClientListItem;
             clientsList.MouseDown += OnClientsListMouseDown;
 
@@ -428,7 +464,7 @@ namespace MultiHeadphone
             };
 
             allowPhoneMicChk = new CheckBox();
-            allowPhoneMicChk.Text = "Allow Phone Mics (Phones can speak to PC & all phones)";
+            allowPhoneMicChk.Text = "Allow All Phone Mics (or toggle 'Mic' per phone above)";
             allowPhoneMicChk.AutoSize = false;
             allowPhoneMicChk.ForeColor = Theme.Text;
             allowPhoneMicChk.BackColor = Theme.Bg;
@@ -503,6 +539,28 @@ namespace MultiHeadphone
                 }
             };
 
+            disconnectAllBtn = new ActionButton();
+            disconnectAllBtn.Text = "Disconnect All Phones (0)";
+            disconnectAllBtn.FillColor = Theme.InputBg;
+            disconnectAllBtn.HoverColor = Theme.StopHover;
+            disconnectAllBtn.TextColor = Theme.Muted;
+            disconnectAllBtn.BorderColor = Theme.CardBorder;
+            disconnectAllBtn.Radius = 2;
+            disconnectAllBtn.FontSize = 8.75f;
+            disconnectAllBtn.TextStyle = FontStyle.Bold;
+            disconnectAllBtn.Enabled = false;
+            disconnectAllBtn.Click += delegate
+            {
+                int kicked = server.DisconnectAllClients();
+                checkedClientIds.Clear();
+                RefreshClients();
+                if (kicked > 0)
+                {
+                    noteLbl.ForeColor = Theme.Warn;
+                    noteLbl.Text = "Disconnected all " + kicked + " phone(s) at once.";
+                }
+            };
+
             noteLbl = new Label();
             noteLbl.AutoSize = false;
             noteLbl.AutoEllipsis = true;
@@ -513,13 +571,13 @@ namespace MultiHeadphone
 
             Controls.AddRange(new Control[]
             {
-                hdr, adapterCombo, keyLbl, keywordBox, newKeywordBtn, safeHttpsChk,
+                hdr, qrPowerBtn, adapterCombo, keyLbl, keywordBox, newKeywordBtn, safeHttpsChk,
                 qrCard, urlLbl, copyBtn,
                 countLbl, selectAllChk, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
                 offLbl, offsetSlider, offsetValLbl,
-                allowPhoneMicChk, firewallBtn, hotspotBtn, noteLbl
+                allowPhoneMicChk, firewallBtn, hotspotBtn, disconnectAllBtn, noteLbl
             });
 
             LayoutControls();
@@ -546,23 +604,24 @@ namespace MultiHeadphone
             const int pad = 18;
             int innerW = Math.Max(320, ClientSize.Width - pad * 2);
 
-            hdr.Location = new Point(pad, 10);
-            adapterCombo.Bounds = new Rectangle(pad, 30, innerW, 26);
+            hdr.Bounds = new Rectangle(pad, 10, Math.Max(180, innerW - 96), 20);
+            qrPowerBtn.Bounds = new Rectangle(pad + innerW - 88, 7, 88, 24);
+            adapterCombo.Bounds = new Rectangle(pad, 34, innerW, 26);
 
-            keyLbl.Bounds = new Rectangle(pad, 62, 62, 22);
+            keyLbl.Bounds = new Rectangle(pad, 66, 62, 22);
             int safeW = Math.Max(96, Math.Min(116, innerW - 246));
             int kwW = Math.Max(104, innerW - 64 - 48 - safeW - 10);
-            keywordBox.Bounds = new Rectangle(pad + 64, 61, kwW, 22);
-            newKeywordBtn.Bounds = new Rectangle(pad + 64 + kwW + 6, 61, 46, 22);
-            safeHttpsChk.Bounds = new Rectangle(pad + innerW - safeW, 62, safeW, 22);
+            keywordBox.Bounds = new Rectangle(pad + 64, 65, kwW, 22);
+            newKeywordBtn.Bounds = new Rectangle(pad + 64 + kwW + 6, 65, 46, 22);
+            safeHttpsChk.Bounds = new Rectangle(pad + innerW - safeW, 66, safeW, 22);
 
-            // Fixed vertical budget outside QR & clientsList = 386px
-            int availFlex = Math.Max(214, ClientSize.Height - 386);
-            int qrSide = Math.Max(150, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.68)));
-            if (availFlex - qrSide < 64) qrSide = Math.Max(150, availFlex - 64);
-            int listH = Math.Max(64, availFlex - qrSide);
+            // Fixed vertical budget outside QR & clientsList = 424px
+            int availFlex = Math.Max(200, ClientSize.Height - 424);
+            int qrSide = Math.Max(140, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.64)));
+            if (availFlex - qrSide < 72) qrSide = Math.Max(140, availFlex - 72);
+            int listH = Math.Max(72, availFlex - qrSide);
 
-            int y = 92;
+            int y = 96;
             qrCard.Bounds = new Rectangle((ClientSize.Width - qrSide) / 2, y, qrSide, qrSide);
             qrBox.Bounds = new Rectangle(6, 6, Math.Max(32, qrSide - 12), Math.Max(32, qrSide - 12));
             y += qrSide + 8;
@@ -602,6 +661,9 @@ namespace MultiHeadphone
             int fwW = Math.Min(196, (innerW - 8) * 58 / 100);
             firewallBtn.Bounds = new Rectangle(pad, y, fwW, 28);
             hotspotBtn.Bounds = new Rectangle(pad + fwW + 8, y, Math.Max(110, innerW - fwW - 8), 28);
+            y += 34;
+
+            disconnectAllBtn.Bounds = new Rectangle(pad, y, innerW, 28);
             y += 34;
 
             noteLbl.Bounds = new Rectangle(pad, y, innerW, 22);
@@ -726,8 +788,60 @@ namespace MultiHeadphone
             return "http://" + ip + ":" + server.Port;
         }
 
+        void OnServerStateChanged()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed) return;
+                    UpdateQrPowerUi();
+                    UpdateQr();
+                    RefreshClients();
+                }));
+            }
+            catch { }
+        }
+
+        void UpdateQrPowerUi()
+        {
+            bool on = server.IsRunning;
+            if (qrPowerBtn != null)
+            {
+                if (on)
+                {
+                    qrPowerBtn.Text = "QR: ON";
+                    qrPowerBtn.FillColor = Theme.TestActiveBg;
+                    qrPowerBtn.HoverColor = Theme.Good;
+                    qrPowerBtn.TextColor = Color.White;
+                    qrPowerBtn.BorderColor = Color.Transparent;
+                }
+                else
+                {
+                    qrPowerBtn.Text = "QR: OFF";
+                    qrPowerBtn.FillColor = Theme.StopBg;
+                    qrPowerBtn.HoverColor = Theme.StopHover;
+                    qrPowerBtn.TextColor = Color.White;
+                    qrPowerBtn.BorderColor = Color.Transparent;
+                }
+                qrPowerBtn.Invalidate();
+            }
+            if (qrCard != null) qrCard.BackColor = on ? Color.White : Theme.Card;
+            if (qrBox != null) qrBox.Visible = on;
+            if (qrOffLbl != null) qrOffLbl.Visible = !on;
+            if (copyBtn != null) copyBtn.Enabled = on;
+        }
+
         void UpdateQr()
         {
+            if (!server.IsRunning)
+            {
+                urlLbl.Text = "QR Phone server is OFF";
+                UpdateQrPowerUi();
+                return;
+            }
+            UpdateQrPowerUi();
             AdapterChoice ac = adapterCombo.SelectedItem as AdapterChoice;
             string ip = ac != null ? ac.Ip : (!string.IsNullOrEmpty(activeIp) ? activeIp : "127.0.0.1");
             activeIp = ip;
@@ -791,13 +905,55 @@ namespace MultiHeadphone
             firewallBtn.Invalidate();
         }
 
+        static void GetRowActionRects(Rectangle bounds, out Rectangle micRect, out Rectangle muteRect, out Rectangle kickRect)
+        {
+            int btnH = Math.Max(18, bounds.Height - 8);
+            int btnY = bounds.Y + (bounds.Height - btnH) / 2;
+            kickRect = new Rectangle(bounds.Right - 30, btnY, 24, btnH);
+            muteRect = new Rectangle(kickRect.Left - 54, btnY, 50, btnH);
+            micRect = new Rectangle(muteRect.Left - 64, btnY, 60, btnH);
+        }
+
         void OnClientsListMouseDown(object sender, MouseEventArgs e)
         {
             if (displayedClients.Count == 0) return;
             int idx = clientsList.IndexFromPoint(e.Location);
             if (idx < 0 || idx >= displayedClients.Count) return;
 
-            string id = displayedClients[idx].Id;
+            PhoneClientInfo c = displayedClients[idx];
+            Rectangle rowRect = clientsList.GetItemRectangle(idx);
+            Rectangle micRect, muteRect, kickRect;
+            GetRowActionRects(rowRect, out micRect, out muteRect, out kickRect);
+
+            if (kickRect.Contains(e.Location))
+            {
+                if (server.DisconnectClient(c.Id))
+                {
+                    checkedClientIds.Remove(c.Id);
+                    RefreshClients();
+                    noteLbl.ForeColor = Theme.Warn;
+                    noteLbl.Text = "Disconnected Phone " + c.SlotNumber + " (" + (c.DeviceName ?? c.RemoteIp) + ").";
+                }
+                return;
+            }
+            if (muteRect.Contains(e.Location))
+            {
+                bool muted = server.ToggleClientAudioMute(c.Id);
+                RefreshClients();
+                noteLbl.ForeColor = muted ? Theme.Warn : Theme.Good;
+                noteLbl.Text = "Phone " + c.SlotNumber + (muted ? " audio MUTED by host." : " audio unmuted.");
+                return;
+            }
+            if (micRect.Contains(e.Location))
+            {
+                bool allowed = server.ToggleClientMicAllowed(c.Id);
+                RefreshClients();
+                noteLbl.ForeColor = allowed ? Theme.Good : Theme.Muted;
+                noteLbl.Text = "Phone " + c.SlotNumber + (allowed ? " mic ALLOWED." : " mic blocked.");
+                return;
+            }
+
+            string id = c.Id;
             if (!checkedClientIds.Remove(id))
                 checkedClientIds.Add(id);
 
@@ -870,34 +1026,60 @@ namespace MultiHeadphone
             string rttStr = c.RttMs > 0 ? ("RTT " + Math.Round(c.RttMs) + " ms") : "syncing...";
             string mainText = "Phone " + c.SlotNumber + "  \u2022  " + name + "  [" + c.RemoteIp + "]  \u2022  " + rttStr;
 
-            string micTag = c.IsSpeaking ? "MIC SPEAKING" : (c.MicEnabled ? "MIC ON" : "");
-            int rightReserve = string.IsNullOrEmpty(micTag) ? 8 : 112;
+            Rectangle micRect, muteRect, kickRect;
+            GetRowActionRects(e.Bounds, out micRect, out muteRect, out kickRect);
 
-            Color mainColor = c.IsSpeaking ? Theme.Good : Theme.Text;
+            Color mainColor = c.AudioMuted ? Theme.Muted : (c.IsSpeaking ? Theme.Good : Theme.Text);
             TextRenderer.DrawText(e.Graphics, mainText, clientsList.Font,
-                new Rectangle(e.Bounds.X + 28, e.Bounds.Y, Math.Max(40, e.Bounds.Width - rightReserve - 30), e.Bounds.Height),
+                new Rectangle(e.Bounds.X + 28, e.Bounds.Y, Math.Max(40, micRect.Left - e.Bounds.X - 34), e.Bounds.Height),
                 mainColor, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
-            if (!string.IsNullOrEmpty(micTag))
-            {
-                Rectangle tagRect = new Rectangle(e.Bounds.Right - 106, e.Bounds.Y + 3, 100, e.Bounds.Height - 6);
-                Color badgeBg = c.IsSpeaking ? Theme.TestActiveBg : Theme.WarnBg;
-                Color badgeFg = c.IsSpeaking ? Color.White : Theme.Warn;
-                using (SolidBrush bb = new SolidBrush(badgeBg))
-                    e.Graphics.FillRectangle(bb, tagRect);
-                using (Font bf = Theme.Font(7.75f, FontStyle.Bold))
-                    TextRenderer.DrawText(e.Graphics, micTag, bf, tagRect, badgeFg,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
+            Color micBg = c.IsSpeaking ? Theme.TestActiveBg : (c.MicAllowed ? Color.FromArgb(34, 96, 54) : Theme.InputBg);
+            Color micFg = c.IsSpeaking ? Color.White : (c.MicAllowed ? Theme.Good : Theme.Muted);
+            string micTxt = c.IsSpeaking ? "SPEAK" : (c.MicAllowed ? "Mic ON" : "Mic OFF");
+            using (SolidBrush mb = new SolidBrush(micBg)) e.Graphics.FillRectangle(mb, micRect);
+            using (Pen mp = new Pen(Theme.CardBorder, 1f)) e.Graphics.DrawRectangle(mp, micRect.X, micRect.Y, micRect.Width - 1, micRect.Height - 1);
+            using (Font bf = Theme.Font(7.75f, FontStyle.Bold))
+                TextRenderer.DrawText(e.Graphics, micTxt, bf, micRect, micFg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            Color muteBg = c.AudioMuted ? Theme.WarnBg : Theme.InputBg;
+            Color muteFg = c.AudioMuted ? Theme.Warn : Theme.Text;
+            string muteTxt = c.AudioMuted ? "Muted" : "Mute";
+            using (SolidBrush ub = new SolidBrush(muteBg)) e.Graphics.FillRectangle(ub, muteRect);
+            using (Pen up = new Pen(Theme.CardBorder, 1f)) e.Graphics.DrawRectangle(up, muteRect.X, muteRect.Y, muteRect.Width - 1, muteRect.Height - 1);
+            using (Font bf2 = Theme.Font(7.75f, FontStyle.Bold))
+                TextRenderer.DrawText(e.Graphics, muteTxt, bf2, muteRect, muteFg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            using (SolidBrush kb = new SolidBrush(Theme.StopBg)) e.Graphics.FillRectangle(kb, kickRect);
+            using (Font kf = Theme.Font(8.25f, FontStyle.Bold))
+                TextRenderer.DrawText(e.Graphics, "\u2715", kf, kickRect, Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
         public void RefreshClients()
         {
             if (IsDisposed) return;
             List<PhoneClientInfo> list = server.GetConnectedClients();
-            countLbl.Text = "Connected: " + list.Count + " / " + PhoneStreamServer.MaxClients + " phones  \u2022  Port " + server.Port;
+            if (!server.IsRunning)
+                countLbl.Text = "QR Phone server is OFF";
+            else
+                countLbl.Text = "Connected: " + list.Count + " / " + PhoneStreamServer.MaxClients + " phones  \u2022  Port " + server.Port;
+
+            if (disconnectAllBtn != null)
+            {
+                bool hasAny = list.Count > 0;
+                disconnectAllBtn.Text = "Disconnect All Phones (" + list.Count + ")";
+                disconnectAllBtn.Enabled = hasAny;
+                disconnectAllBtn.FillColor = hasAny ? Theme.StopBg : Theme.InputBg;
+                disconnectAllBtn.TextColor = hasAny ? Color.White : Theme.Muted;
+                disconnectAllBtn.BorderColor = hasAny ? Color.Transparent : Theme.CardBorder;
+                disconnectAllBtn.Invalidate();
+            }
 
             StringBuilder sig = new StringBuilder();
+            sig.Append(server.IsRunning ? "ON:" : "OFF:");
             HashSet<string> liveIds = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < list.Count; i++)
             {
@@ -906,7 +1088,10 @@ namespace MultiHeadphone
                 sig.Append(c.Id).Append('#').Append(c.SlotNumber).Append('|')
                    .Append(c.DeviceName).Append('|').Append(c.RemoteIp).Append('|')
                    .Append(Math.Round(c.RttMs)).Append('|')
-                   .Append(c.MicEnabled ? '1' : '0').Append(c.IsSpeaking ? 'S' : '_').Append(';');
+                   .Append(c.MicAllowed ? 'A' : 'a')
+                   .Append(c.MicEnabled ? '1' : '0')
+                   .Append(c.AudioMuted ? 'M' : 'm')
+                   .Append(c.IsSpeaking ? 'S' : '_').Append(';');
             }
             checkedClientIds.IntersectWith(liveIds);
 
@@ -954,6 +1139,7 @@ namespace MultiHeadphone
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
             server.SafeHttpsChanged -= OnSafeHttpsChanged;
+            server.ServerStateChanged -= OnServerStateChanged;
             if (refreshTimer != null)
             {
                 refreshTimer.Stop();

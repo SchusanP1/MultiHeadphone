@@ -10,6 +10,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -22,7 +23,9 @@ namespace MultiHeadphone
         public string DeviceName;
         public string RemoteIp;
         public double RttMs;
+        public bool MicAllowed;
         public bool MicEnabled;
+        public bool AudioMuted;
         public bool IsSpeaking;
         public DateTime ConnectedAt;
     }
@@ -120,13 +123,16 @@ namespace MultiHeadphone
             public readonly TcpClient Tcp;
             public readonly Stream Stream;
             public readonly object QueueLock = new object();
+            public readonly object WriteLock = new object();
             public readonly Queue<byte[]> AudioQueue = new Queue<byte[]>(8);
             public readonly Queue<byte[]> ControlQueue = new Queue<byte[]>(8);
             public readonly AutoResetEvent Wake = new AutoResetEvent(false);
             public readonly StereoRingBuffer MicRing = new StereoRingBuffer(48000);
             public volatile bool Alive = true;
             public volatile string DeviceName;
+            public volatile bool MicAllowed = true;
             public volatile bool MicEnabled;
+            public volatile bool AudioMuted;
             public volatile bool IsSpeaking;
             public long LastSpeakingTick;
             public double LastRttMs = 0;
@@ -189,15 +195,69 @@ namespace MultiHeadphone
 
         readonly object tunnelLock = new object();
         Process cloudflaredProc;
+        IntPtr tunnelJobHandle = IntPtr.Zero;
         int tunnelGen;
         volatile string safeHttpsUrl;
         volatile string safeHttpsStatus = "Off";
+        AudioEngine lastEngine;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
 
         public volatile int TargetBufferMs = 200;
         public volatile int SyncOffsetMs = 0;
         public volatile int DefaultToneMode = (int)SlotToneMode.Normal;
         public volatile bool AllowPhoneMics = false;
         public volatile bool SafeHttpsEnabled = true;
+        public volatile bool QrEnabled = true;
         public volatile string RoomKeyword = "multiheadphone";
 
         static X509Certificate2 tlsCert;
@@ -216,6 +276,42 @@ namespace MultiHeadphone
 
         public event Action ClientsChanged;
         public event Action SafeHttpsChanged;
+        public event Action ServerStateChanged;
+
+        public void AttachEngine(AudioEngine audioEngine)
+        {
+            lastEngine = audioEngine;
+        }
+
+        void NotifyServerStateChanged()
+        {
+            Action h = ServerStateChanged;
+            if (h != null)
+            {
+                try { h(); } catch { }
+            }
+        }
+
+        public bool SetQrEnabled(bool enabled)
+        {
+            QrEnabled = enabled;
+            if (!enabled)
+            {
+                Stop();
+                NotifyServerStateChanged();
+                return false;
+            }
+            if (!serverRunning)
+            {
+                AudioEngine targetEng = lastEngine ?? engine;
+                if (targetEng != null)
+                {
+                    try { Start(targetEng, DefaultPort); } catch { }
+                }
+            }
+            NotifyServerStateChanged();
+            return serverRunning;
+        }
 
         static readonly string[] KeywordWords = new string[]
         {
@@ -273,7 +369,9 @@ namespace MultiHeadphone
         public void Start(AudioEngine audioEngine, int preferredPort)
         {
             Stop();
+            KillStaleCloudflaredProcesses();
             engine = audioEngine;
+            lastEngine = audioEngine;
             if (preferredPort <= 0) preferredPort = DefaultPort;
 
             TcpListener bound = null;
@@ -283,8 +381,9 @@ namespace MultiHeadphone
                 try
                 {
                     TcpListener tl = new TcpListener(IPAddress.Any, p);
-                    try { tl.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
+                    try { tl.Server.ExclusiveAddressUse = true; } catch { }
                     tl.Start(64);
+                    try { SetHandleInformation(tl.Server.Handle, 1u, 0u); } catch { }
                     bound = tl;
                     chosenPort = p;
                     break;
@@ -296,6 +395,7 @@ namespace MultiHeadphone
 
             listener = bound;
             Port = chosenPort;
+            QrEnabled = true;
             serverRunning = true;
 
             acceptThread = new Thread(new ThreadStart(AcceptLoop));
@@ -312,6 +412,7 @@ namespace MultiHeadphone
             mdnsThread.Start();
 
             if (SafeHttpsEnabled) StartSafeHttpsTunnel();
+            NotifyServerStateChanged();
         }
 
         void StartSafeHttpsTunnel()
@@ -343,11 +444,79 @@ namespace MultiHeadphone
                 safeHttpsUrl = null;
                 safeHttpsStatus = SafeHttpsEnabled ? "Stopped" : "Off";
             }
+            KillStaleCloudflaredProcesses();
             NotifySafeHttpsChanged();
+        }
+
+        static void KillStaleCloudflaredProcesses()
+        {
+            string expectedPath = Path.Combine(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MultiHeadphone"),
+                "cloudflared.exe");
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("cloudflared");
+                if (procs == null) return;
+                foreach (Process p in procs)
+                {
+                    try
+                    {
+                        string mod = null;
+                        try { mod = p.MainModule != null ? p.MainModule.FileName : null; } catch { }
+                        if (!string.IsNullOrEmpty(mod) && string.Equals(mod, expectedPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!p.HasExited)
+                            {
+                                p.Kill();
+                                p.WaitForExit(1000);
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        void AssignProcessToKillJobLocked(Process proc)
+        {
+            try
+            {
+                if (tunnelJobHandle != IntPtr.Zero)
+                {
+                    try { CloseHandle(tunnelJobHandle); } catch { }
+                    tunnelJobHandle = IntPtr.Zero;
+                }
+                IntPtr job = CreateJobObject(IntPtr.Zero, null);
+                if (job != IntPtr.Zero)
+                {
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                    info.BasicLimitInformation.LimitFlags = 0x2000u; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    if (SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))) &&
+                        AssignProcessToJobObject(job, proc.Handle))
+                    {
+                        tunnelJobHandle = job;
+                    }
+                    else
+                    {
+                        CloseHandle(job);
+                    }
+                }
+            }
+            catch { }
         }
 
         void KillTunnelProcessLocked()
         {
+            if (tunnelJobHandle != IntPtr.Zero)
+            {
+                try { CloseHandle(tunnelJobHandle); } catch { }
+                tunnelJobHandle = IntPtr.Zero;
+            }
             if (cloudflaredProc != null)
             {
                 try
@@ -420,11 +589,13 @@ namespace MultiHeadphone
                         return;
                     }
                     cloudflaredProc = proc;
+                    AssignProcessToKillJobLocked(proc);
                 }
 
                 proc.OutputDataReceived += delegate { };
                 proc.BeginOutputReadLine();
 
+                string pendingUrl = null;
                 while (true)
                 {
                     string line = proc.StandardError.ReadLine();
@@ -433,15 +604,47 @@ namespace MultiHeadphone
                     string url = ExtractTryCloudflareUrl(line);
                     if (!string.IsNullOrEmpty(url))
                     {
+                        pendingUrl = url;
+                        lock (tunnelLock)
+                        {
+                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                                safeHttpsStatus = "Registering Safe HTTPS...";
+                        }
+                        NotifySafeHttpsChanged();
+
+                        string capturedUrl = pendingUrl;
+                        Thread fallbackTimer = new Thread(new ThreadStart(delegate
+                        {
+                            Thread.Sleep(2200);
+                            bool promoted = false;
+                            lock (tunnelLock)
+                            {
+                                if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && string.IsNullOrEmpty(safeHttpsUrl))
+                                {
+                                    safeHttpsUrl = capturedUrl;
+                                    safeHttpsStatus = "Safe HTTPS Active";
+                                    promoted = true;
+                                }
+                            }
+                            if (promoted) NotifySafeHttpsChanged();
+                        }));
+                        fallbackTimer.IsBackground = true;
+                        fallbackTimer.Start();
+                    }
+                    if (!string.IsNullOrEmpty(pendingUrl) &&
+                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        bool promotedNow = false;
                         lock (tunnelLock)
                         {
                             if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
                             {
-                                safeHttpsUrl = url;
+                                safeHttpsUrl = pendingUrl;
                                 safeHttpsStatus = "Safe HTTPS Active";
+                                promotedNow = true;
                             }
                         }
-                        NotifySafeHttpsChanged();
+                        if (promotedNow) NotifySafeHttpsChanged();
                     }
                 }
                 try { proc.WaitForExit(1000); } catch { }
@@ -672,24 +875,141 @@ namespace MultiHeadphone
             {
                 EnsureTlsCertificateAsync();
             }
-            else
+            lock (clientsLock)
             {
-                bool changed = false;
-                lock (clientsLock)
+                foreach (PhoneClient c in clients)
                 {
-                    foreach (PhoneClient c in clients)
+                    c.MicAllowed = allow;
+                    if (!allow)
                     {
-                        if (c.MicEnabled || c.IsSpeaking)
+                        c.MicEnabled = false;
+                        c.IsSpeaking = false;
+                    }
+                }
+            }
+            NotifyClientsChanged();
+            BroadcastConfigUpdate();
+        }
+
+        public bool ToggleClientMicAllowed(string clientId)
+        {
+            if (string.IsNullOrEmpty(clientId)) return false;
+            PhoneClient found = null;
+            bool newState = false;
+            lock (clientsLock)
+            {
+                foreach (PhoneClient c in clients)
+                {
+                    if (string.Equals(c.Id, clientId, StringComparison.Ordinal))
+                    {
+                        newState = !c.MicAllowed;
+                        c.MicAllowed = newState;
+                        if (!newState)
                         {
                             c.MicEnabled = false;
                             c.IsSpeaking = false;
-                            changed = true;
                         }
+                        found = c;
+                        break;
                     }
                 }
-                if (changed) NotifyClientsChanged();
             }
+            if (found != null)
+            {
+                found.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(BuildClientControlJson(found, "cfg"))));
+                NotifyClientsChanged();
+            }
+            return newState;
+        }
+
+        public bool ToggleClientAudioMute(string clientId)
+        {
+            if (string.IsNullOrEmpty(clientId)) return false;
+            PhoneClient found = null;
+            bool newMuted = false;
+            lock (clientsLock)
+            {
+                foreach (PhoneClient c in clients)
+                {
+                    if (string.Equals(c.Id, clientId, StringComparison.Ordinal))
+                    {
+                        newMuted = !c.AudioMuted;
+                        c.AudioMuted = newMuted;
+                        found = c;
+                        break;
+                    }
+                }
+            }
+            if (found != null)
+            {
+                found.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(BuildClientControlJson(found, "cfg"))));
+                NotifyClientsChanged();
+            }
+            return newMuted;
+        }
+
+        static void SendKickedAndClose(PhoneClient c)
+        {
+            if (c == null) return;
+            c.Alive = false;
+            c.MicEnabled = false;
+            c.IsSpeaking = false;
+            c.Wake.Set();
+            try
+            {
+                byte[] kickedFrame = WrapWsFrame(0x1, Encoding.UTF8.GetBytes("{\"t\":\"kicked\"}"));
+                byte[] closeFrame = WrapWsFrame(0x8, new byte[0]);
+                lock (c.WriteLock)
+                {
+                    try { c.Tcp.SendTimeout = 150; } catch { }
+                    c.Stream.Write(kickedFrame, 0, kickedFrame.Length);
+                    c.Stream.Write(closeFrame, 0, closeFrame.Length);
+                    c.Stream.Flush();
+                }
+                try { c.Tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                Thread.Sleep(25);
+            }
+            catch { }
+            try { c.Tcp.Close(); } catch { }
+        }
+
+        public bool DisconnectClient(string clientId)
+        {
+            if (string.IsNullOrEmpty(clientId)) return false;
+            PhoneClient target = null;
+            lock (clientsLock)
+            {
+                for (int i = 0; i < clients.Count; i++)
+                {
+                    if (string.Equals(clients[i].Id, clientId, StringComparison.Ordinal))
+                    {
+                        target = clients[i];
+                        clients.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            if (target == null) return false;
+            SendKickedAndClose(target);
+            NotifyClientsChanged();
             BroadcastConfigUpdate();
+            return true;
+        }
+
+        public int DisconnectAllClients()
+        {
+            List<PhoneClient> snapshot;
+            lock (clientsLock)
+            {
+                snapshot = new List<PhoneClient>(clients);
+                clients.Clear();
+            }
+            foreach (PhoneClient c in snapshot)
+            {
+                SendKickedAndClose(c);
+            }
+            NotifyClientsChanged();
+            return snapshot.Count;
         }
 
         int AllocateSlotNumberLocked()
@@ -724,13 +1044,12 @@ namespace MultiHeadphone
             }
             foreach (PhoneClient c in snapshot)
             {
-                c.Alive = false;
-                c.Wake.Set();
-                try { c.Tcp.Close(); } catch { }
+                SendKickedAndClose(c);
             }
             if (acceptThread != null) { try { acceptThread.Join(600); } catch { } acceptThread = null; }
             if (broadcastThread != null) { try { broadcastThread.Join(600); } catch { } broadcastThread = null; }
             if (mdnsThread != null) { try { mdnsThread.Join(400); } catch { } mdnsThread = null; }
+            NotifyClientsChanged();
         }
 
         public void Dispose()
@@ -751,7 +1070,9 @@ namespace MultiHeadphone
                     info.DeviceName = c.DeviceName;
                     info.RemoteIp = c.RemoteIp;
                     info.RttMs = c.LastRttMs;
+                    info.MicAllowed = c.MicAllowed;
                     info.MicEnabled = c.MicEnabled;
+                    info.AudioMuted = c.AudioMuted;
                     info.IsSpeaking = c.IsSpeaking;
                     info.ConnectedAt = c.ConnectedAt;
                     list.Add(info);
@@ -774,21 +1095,29 @@ namespace MultiHeadphone
             }
         }
 
-        public void BroadcastConfigUpdate()
+        string BuildClientControlJson(PhoneClient c, string msgType)
         {
             string kw = SanitizeKeyword(RoomKeyword);
-            string json = "{\"t\":\"cfg\",\"buf\":" + TargetBufferMs +
+            return "{\"t\":\"" + msgType + "\",\"id\":\"" + c.Id +
+                "\",\"num\":" + c.SlotNumber +
+                ",\"key\":\"" + kw + "\"" +
+                ",\"allowMic\":" + (c.MicAllowed ? "true" : "false") +
+                ",\"muted\":" + (c.AudioMuted ? "true" : "false") +
+                ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
+                ",\"buf\":" + TargetBufferMs +
                 ",\"off\":" + SyncOffsetMs +
                 ",\"eq\":" + DefaultToneMode +
-                ",\"key\":\"" + kw + "\"" +
-                ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
-                ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
                 ",\"cnt\":" + ConnectedCount + "}";
-            byte[] frame = WrapWsFrame(0x1, Encoding.UTF8.GetBytes(json));
-            lock (clientsLock)
+        }
+
+        public void BroadcastConfigUpdate()
+        {
+            List<PhoneClient> snapshot;
+            lock (clientsLock) snapshot = new List<PhoneClient>(clients);
+            foreach (PhoneClient c in snapshot)
             {
-                foreach (PhoneClient c in clients)
-                    c.EnqueueControl(frame);
+                string json = BuildClientControlJson(c, "cfg");
+                c.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(json)));
             }
         }
 
@@ -1077,18 +1406,10 @@ namespace MultiHeadphone
                     {
                         slotNum = AllocateSlotNumberLocked();
                         registered = new PhoneClient("P" + num, slotNum, uaName, ip, tcp, stream);
+                        registered.MicAllowed = AllowPhoneMics;
                         clients.Add(registered);
                     }
-                    string kw = SanitizeKeyword(RoomKeyword);
-                    string welcome = "{\"t\":\"welcome\",\"id\":\"" + registered.Id +
-                        "\",\"num\":" + registered.SlotNumber +
-                        ",\"key\":\"" + kw + "\"" +
-                        ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
-                        ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
-                        ",\"buf\":" + TargetBufferMs +
-                        ",\"off\":" + SyncOffsetMs +
-                        ",\"eq\":" + DefaultToneMode +
-                        ",\"cnt\":" + ConnectedCount + "}";
+                    string welcome = BuildClientControlJson(registered, "welcome");
                     registered.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(welcome)));
                     NotifyClientsChanged();
                     BroadcastConfigUpdate();
@@ -1097,7 +1418,11 @@ namespace MultiHeadphone
                     writerThread.IsBackground = true;
                     writerThread.Start(registered);
 
-                    ClientReaderLoop(registered);
+                    PhoneClient wsClient = registered;
+                    registered = null;
+                    Thread readerThread = new Thread(new ParameterizedThreadStart(RunWebSocketClientLoop));
+                    readerThread.IsBackground = true;
+                    readerThread.Start(wsClient);
                 }
                 else if (reqText.StartsWith("GET /favicon.ico", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1140,6 +1465,29 @@ namespace MultiHeadphone
             }
         }
 
+        void RunWebSocketClientLoop(object state)
+        {
+            PhoneClient wsClient = (PhoneClient)state;
+            try
+            {
+                ClientReaderLoop(wsClient);
+            }
+            catch { }
+            finally
+            {
+                wsClient.Alive = false;
+                wsClient.Wake.Set();
+                bool removed = false;
+                lock (clientsLock) removed = clients.Remove(wsClient);
+                try { wsClient.Tcp.Close(); } catch { }
+                if (removed)
+                {
+                    NotifyClientsChanged();
+                    BroadcastConfigUpdate();
+                }
+            }
+        }
+
         void ClientWriterLoop(object state)
         {
             PhoneClient c = (PhoneClient)state;
@@ -1155,7 +1503,10 @@ namespace MultiHeadphone
                     }
                     if (frame != null)
                     {
-                        c.Stream.Write(frame, 0, frame.Length);
+                        lock (c.WriteLock)
+                        {
+                            c.Stream.Write(frame, 0, frame.Length);
+                        }
                     }
                     else
                     {
@@ -1211,14 +1562,14 @@ namespace MultiHeadphone
                 }
                 if (opcode == 0x2 && len >= 4 && payload[0] == 0x02)
                 {
-                    if (!AllowPhoneMics)
+                    if (!c.MicAllowed)
                     {
                         if (c.MicEnabled || c.IsSpeaking)
                         {
                             c.MicEnabled = false;
                             c.IsSpeaking = false;
                             NotifyClientsChanged();
-                            BroadcastConfigUpdate();
+                            c.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(BuildClientControlJson(c, "cfg"))));
                         }
                         continue;
                     }
@@ -1233,7 +1584,7 @@ namespace MultiHeadphone
                         float[] upL = new float[upCount];
                         float[] upR = new float[upCount];
                         float prev = c.LastUpSample;
-                        float targetGate = spkNow ? 1.0f : 0.04f;
+                        float targetGate = spkNow ? 1.0f : 0.08f;
                         for (int i = 0; i < count; i++)
                         {
                             int off = 4 + i * 2;
@@ -1301,11 +1652,11 @@ namespace MultiHeadphone
                     else if (msg.IndexOf("\"mic\"", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         bool on = msg.IndexOf("\"on\":true", StringComparison.OrdinalIgnoreCase) >= 0;
-                        if (on && !AllowPhoneMics)
+                        if (on && !c.MicAllowed)
                         {
                             c.MicEnabled = false;
                             c.IsSpeaking = false;
-                            BroadcastConfigUpdate();
+                            c.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(BuildClientControlJson(c, "cfg"))));
                         }
                         else
                         {
@@ -1330,7 +1681,8 @@ namespace MultiHeadphone
                         string pong = "{\"t\":\"pong\",\"c\":" + cid +
                             ",\"s\":" + nowMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) +
                             ",\"num\":" + c.SlotNumber +
-                            ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
+                            ",\"allowMic\":" + (c.MicAllowed ? "true" : "false") +
+                            ",\"muted\":" + (c.AudioMuted ? "true" : "false") +
                             ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
                             ",\"buf\":" + TargetBufferMs +
                             ",\"off\":" + SyncOffsetMs +
@@ -1369,7 +1721,7 @@ namespace MultiHeadphone
                 StereoRingBuffer rb = eng != null ? eng.ActiveRing : null;
                 StereoRingBuffer micRb = eng != null ? eng.ActiveMicRing : null;
                 bool sharing = eng != null && eng.IsSharing && rb != null;
-                bool micActive = eng != null && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
+                bool micActive = eng != null && micRb != null && micRb.SecondsSinceLastWrite < 0.35 && micRb.WritePosition >= 1600;
 
                 List<PhoneClient> snapshot;
                 lock (clientsLock) snapshot = new List<PhoneClient>(clients);
@@ -1383,12 +1735,12 @@ namespace MultiHeadphone
                 for (int i = 0; i < cnt; i++)
                 {
                     PhoneClient c = snapshot[i];
-                    if (c.IsSpeaking && (!AllowPhoneMics || !c.MicEnabled || (nowTick - c.LastSpeakingTick) > spkTimeout))
+                    if (c.IsSpeaking && (!c.MicAllowed || !c.MicEnabled || (nowTick - c.LastSpeakingTick) > spkTimeout))
                     {
                         c.IsSpeaking = false;
                         anySpeakingChanged = true;
                     }
-                    if (AllowPhoneMics && c.MicEnabled && c.MicRing.SecondsSinceLastWrite < 0.35 && c.MicRing.WritePosition >= 1600)
+                    if (c.MicAllowed && c.MicEnabled && c.MicRing.SecondsSinceLastWrite < 0.35 && c.MicRing.WritePosition >= 1600)
                     {
                         anyPhoneMicActive = true;
                         if (c.IsSpeaking) anyPhoneSpeakingNow = true;
@@ -1484,10 +1836,11 @@ namespace MultiHeadphone
                 if (micActive)
                 {
                     double micRatio = (double)micRb.SampleRate / SampleRate;
-                    double micTarget = micRb.EstimatedWritePositionNow - micRb.SampleRate * 0.030 - (PacketFrames * micRatio);
+                    double micTarget = micRb.WritePosition - (micRb.SampleRate * 0.055) - (PacketFrames * micRatio);
                     double micMax = micRb.WritePosition - (PacketFrames * micRatio) - 16.0;
                     if (micTarget > micMax) micTarget = micMax;
-                    if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.080)
+                    if (micTarget < 0.0) micTarget = 0.0;
+                    if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.150)
                     {
                         micReadPos = micTarget;
                         micLocked = true;
@@ -1522,7 +1875,7 @@ namespace MultiHeadphone
                     for (int ci = 0; ci < cnt; ci++)
                     {
                         PhoneClient c = snapshot[ci];
-                        if (!AllowPhoneMics || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.35 || c.MicRing.WritePosition < 1600)
+                        if (!c.MicAllowed || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.35 || c.MicRing.WritePosition < 1600)
                             continue;
 
                         if (c.IsSpeaking) speakingCount++;
@@ -1530,6 +1883,7 @@ namespace MultiHeadphone
                         double prTarget = c.MicRing.WritePosition - (c.MicRing.SampleRate * 0.085) - PacketFrames;
                         double prMax = c.MicRing.WritePosition - PacketFrames - 16.0;
                         if (prTarget > prMax) prTarget = prMax;
+                        if (prTarget < 0.0) prTarget = 0.0;
                         if (!c.MicReadLocked || Math.Abs(prTarget - c.MicReadPos) > c.MicRing.SampleRate * 0.180)
                         {
                             c.MicReadPos = prTarget;
@@ -1566,7 +1920,10 @@ namespace MultiHeadphone
                     byte[] payload = EncodeImaAdpcmPacket(left, right, PacketFrames, playAtMs, ref stepL, ref stepR);
                     byte[] wsFrame = WrapWsFrame(0x2, payload);
                     for (int i = 0; i < cnt; i++)
-                        snapshot[i].EnqueueAudio(wsFrame);
+                    {
+                        if (!snapshot[i].AudioMuted)
+                            snapshot[i].EnqueueAudio(wsFrame);
+                    }
                 }
                 else
                 {
@@ -1580,6 +1937,7 @@ namespace MultiHeadphone
                     for (int ci = 0; ci < cnt; ci++)
                     {
                         PhoneClient c = snapshot[ci];
+                        if (c.AudioMuted) continue;
                         float[] own;
                         if (!perPhoneAudio.TryGetValue(c, out own))
                         {
@@ -1958,7 +2316,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   var running=false, manualStop=false, clockOff=0, synced=false, bestRtt=9999;
   var chMode=0, eqCustom=false, localOff=0, lastRtt=0, pingId=1, pings={}, pingSamples=[];
   var pingTimer=null, reconnTimer=null, wakeLock=null;
-  var slotNum=0, allowMic=false, hasHttps=false;
+  var slotNum=0, allowMic=false, hasHttps=false, hostMuted=false, micHoldUntil=0;
   var micOn=false, micStream=null, micSrc=null, micProc=null, micMute=null;
 
   var devNumEl=document.getElementById('devNum'), devTitleEl=document.getElementById('devTitle');
@@ -2037,7 +2395,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     }
   }
 
-  vol.oninput=function(){ volV.textContent=vol.value+'%'; if(gainNode) gainNode.gain.value=(vol.value/100); };
+  vol.oninput=function(){ volV.textContent=vol.value+'%'; if(gainNode) gainNode.gain.value = hostMuted ? 0 : (vol.value/100); };
   off.oninput=function(){ localOff=parseInt(off.value,10)||0; offV.textContent=localOff+' ms'; };
   eq.onchange=function(){ eqCustom=true; applyEq(parseInt(eq.value,10)||0); };
   var chBtns=document.querySelectorAll('.ch button');
@@ -2138,7 +2496,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
 
     b1=ctx.createBiquadFilter(); b2=ctx.createBiquadFilter(); b3=ctx.createBiquadFilter(); b4=ctx.createBiquadFilter();
     eqPre=ctx.createGain(); gainNode=ctx.createGain();
-    gainNode.gain.value=vol.value/100;
+    gainNode.gain.value = hostMuted ? 0 : (vol.value/100);
     procNode=ctx.createScriptProcessor(2048, 0, 2);
     procNode.onaudioprocess=onAudioProcess;
     procNode.connect(b1);
@@ -2207,7 +2565,9 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
         var cnt=outArr.length;
         if(cnt<=0) return;
         var rms=Math.sqrt(sum/cnt);
-        var spk=(rms > 0.012);
+        var nowT=performance.now();
+        if(rms > 0.0045) micHoldUntil = nowT + 400;
+        var spk=(nowT < micHoldUntil);
         updateMicUi(spk);
         var buf=new ArrayBuffer(4 + cnt*2);
         var dv=new DataView(buf);
@@ -2309,7 +2669,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   function connectWs(withGesture){
     if(reconnTimer){ clearTimeout(reconnTimer); reconnTimer=null; }
     if(running) return;
-    running=true; manualStop=false; playing=false; needSnap=false; synced=false; bestRtt=9999; pingSamples=[];
+    running=true; manualStop=false; hostMuted=false; micHoldUntil=0; playing=false; needSnap=false; synced=false; bestRtt=9999; pingSamples=[];
     wPos=0; rPos=0; lastPktEndWPos=0; lastPktEndServerMs=0; smoothErrMs=0; fadeIn=0;
     syncBtn.disabled=false;
     badge.textContent='Connecting & syncing...'; badge.classList.remove('ok');
@@ -2332,9 +2692,20 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     ws.onmessage=function(ev){
       if(typeof ev.data==='string'){
         var d=JSON.parse(ev.data);
+        if(d.t==='kicked'){
+          manualStop=true;
+          stopInternal();
+          badge.textContent='Disconnected by host';
+          stats.textContent='Tap Connect above to rejoin';
+          return;
+        }
         if(typeof d.num==='number') setSlotDisplay(d.num);
         if(typeof d.key==='string' && d.key) roomPill.textContent='Key: '+d.key;
         if(typeof d.allowMic==='boolean') allowMic=d.allowMic;
+        if(typeof d.muted==='boolean'){
+          hostMuted=d.muted;
+          if(gainNode) gainNode.gain.value = hostMuted ? 0 : (vol.value/100);
+        }
         if(typeof d.hasHttps==='boolean') hasHttps=d.hasHttps;
         if(typeof d.buf==='number') targetBufMs=d.buf;
         if(!eqCustom && typeof d.eq==='number'){ eq.value=String(d.eq); applyEq(d.eq); }
@@ -2345,7 +2716,14 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
           }
           return;
         }
-        if(d.t==='cfg'){ return; }
+        if(d.t==='cfg'){
+          if(hostMuted){
+            var mtag=(slotNum>0 ? ('Phone #'+slotNum+' \u2022 ') : '');
+            badge.textContent=mtag+'Muted by Host';
+            badge.classList.remove('ok');
+          }
+          return;
+        }
         if(d.t==='resync'){ triggerResync(); return; }
         if(d.t==='pong'){
           var t1=performance.now(), t0=pings[d.c]; delete pings[d.c];
@@ -2362,10 +2740,10 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
               synced=true;
             }
             var tag=(slotNum>0 ? ('Phone #'+slotNum+' \u2022 ') : '');
-            badge.textContent=tag+'Synced ('+(d.cnt||1)+' online)';
-            badge.classList.add('ok');
+            badge.textContent=hostMuted ? (tag+'Muted by Host') : (tag+'Synced ('+(d.cnt||1)+' online)');
+            if(hostMuted) badge.classList.remove('ok'); else badge.classList.add('ok');
             var stName=(ctx ? ctx.state : 'off');
-            stats.textContent='RTT: '+rtt.toFixed(1)+' ms | Buf: '+targetBufMs+' ms | Sound: '+stName;
+            stats.textContent='RTT: '+rtt.toFixed(1)+' ms | Buf: '+targetBufMs+' ms | Sound: '+(hostMuted ? 'muted by host' : stName);
             refreshMainButton();
           }
         }

@@ -149,16 +149,23 @@ namespace MultiHeadphone
             // Safety: ensure no app sessions were left muted from an interrupted sync
             try { AudioDevices.UnmuteAllAppSessions(); } catch { }
 
+            phoneServer.AttachEngine(engine);
             LoadDevicesAndSettings();
             RebuildOutputControls();
             UpdateButtons();
 
             try
             {
-                phoneServer.Start(engine, PhoneStreamServer.DefaultPort);
+                if (phoneServer.QrEnabled)
+                    phoneServer.Start(engine, PhoneStreamServer.DefaultPort);
             }
             catch { }
             phoneServer.ClientsChanged += delegate
+            {
+                if (IsDisposed) return;
+                try { BeginInvoke(new Action(delegate { UpdatePhoneCountLabel(); })); } catch { }
+            };
+            phoneServer.ServerStateChanged += delegate
             {
                 if (IsDisposed) return;
                 try { BeginInvoke(new Action(delegate { UpdatePhoneCountLabel(); })); } catch { }
@@ -908,6 +915,7 @@ namespace MultiHeadphone
         public void QuitApp()
         {
             reallyExit = true;
+            try { phoneServer.Stop(); } catch { }
             engine.StopMicRelay();
             engine.Stop();
             RestoreRealSpeakerIfNeeded();
@@ -1658,15 +1666,16 @@ namespace MultiHeadphone
         void UpdatePhoneCountLabel()
         {
             int c = phoneServer.ConnectedCount;
+            bool qrOn = phoneServer.IsRunning;
             engine.HasRemotePhoneClients = (c > 0);
             if (phonesBtn != null)
             {
-                phonesBtn.Text = "QR Phones (" + c + ")";
+                phonesBtn.Text = qrOn ? ("QR Phones (" + c + ")") : "QR Phones (OFF)";
                 phonesBtn.Invalidate();
             }
             if (trayQrItem != null)
             {
-                trayQrItem.Text = "QR Code - Connect Phones (" + c + ")";
+                trayQrItem.Text = qrOn ? ("QR Code - Connect Phones (" + c + ")") : "QR Code - Connect Phones (OFF)";
             }
         }
 
@@ -1913,6 +1922,10 @@ namespace MultiHeadphone
                         {
                             phoneServer.SetSafeHttpsEnabled(v != "0");
                         }
+                        else if (k == "QrServerEnabled")
+                        {
+                            phoneServer.QrEnabled = (v != "0");
+                        }
                         else if (k == "MicVolume")
                         {
                             int mv;
@@ -2047,6 +2060,7 @@ namespace MultiHeadphone
                 sb.AppendLine("AllowPhoneMics=" + (phoneServer.AllowPhoneMics ? "1" : "0"));
                 sb.AppendLine("RoomKeyword=" + PhoneStreamServer.SanitizeKeyword(phoneServer.RoomKeyword));
                 sb.AppendLine("SafeHttps=" + (phoneServer.SafeHttpsEnabled ? "1" : "0"));
+                sb.AppendLine("QrServerEnabled=" + (phoneServer.QrEnabled ? "1" : "0"));
                 sb.AppendLine("MicVolume=" + micVolSlider.Value);
                 sb.AppendLine("MicEchoCancel=" + (micEchoChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
