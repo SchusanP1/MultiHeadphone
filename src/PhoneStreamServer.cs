@@ -2904,7 +2904,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   var chMode=0, eqCustom=false, localOff=0, lastRtt=0, pingId=1, pings={}, pingSamples=[];
   var pingTimer=null, reconnTimer=null, wakeLock=null;
   var slotNum=0, allowMic=false, hasHttps=false, hostMuted=false, micHoldUntil=0;
-  var micOn=false, micStream=null, micSrc=null, micProc=null, micMute=null;
+  var micOn=false, micStarting=false, micStream=null, micSrc=null, micProc=null, micMute=null;
 
   var devNumEl=document.getElementById('devNum'), devTitleEl=document.getElementById('devTitle');
   var badge=document.getElementById('badge'), roomPill=document.getElementById('roomPill'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), micBtn=document.getElementById('micBtn'), stats=document.getElementById('stats');
@@ -2973,6 +2973,12 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       return;
     }
     micBtn.disabled=false;
+    if(micStarting){
+      micBtn.disabled=true;
+      micBtn.className='btn mic';
+      micBtn.textContent='Mic: Starting...';
+      return;
+    }
     if(micOn){
       micBtn.className = speakingNow ? 'btn mic micSpeak' : 'btn mic micLive';
       micBtn.textContent = speakingNow ? 'Mic: LIVE \u2022 Speaking (Tap to Mute)' : 'Mic: LIVE (Tap to Mute)';
@@ -3059,8 +3065,12 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   }
   syncBtn.onclick=triggerResync;
 
+  function setIosAudioSession(mode){
+    try{ if(navigator.audioSession && navigator.audioSession.type!==mode){ navigator.audioSession.type=mode; } }catch(e){}
+  }
+
   function unlockIosAudio(){
-    try{ if(navigator.audioSession){ navigator.audioSession.type='playback'; } }catch(e){}
+    setIosAudioSession((micOn || micStarting) ? 'play-and-record' : 'playback');
     try{
       if(!iosKeepAlive){
         iosKeepAlive=document.createElement('audio');
@@ -3081,6 +3091,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     try{ ctx=new AC({sampleRate:48000, latencyHint:'interactive'}); }
     catch(e){ try{ ctx=new AC({sampleRate:48000}); }catch(e2){ ctx=new AC(); } }
 
+    ctx.onstatechange=function(){ refreshMainButton(); };
     b1=ctx.createBiquadFilter(); b2=ctx.createBiquadFilter(); b3=ctx.createBiquadFilter(); b4=ctx.createBiquadFilter();
     eqPre=ctx.createGain(); gainNode=ctx.createGain();
     gainNode.gain.value = hostMuted ? 0 : (vol.value/100);
@@ -3110,23 +3121,22 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     refreshMainButton();
   }
 
-  function startMic(){
-    if(!allowMic){ updateMicUi(false); return; }
-    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-      stats.textContent='Phone Mic needs Safe HTTPS URL (enable Safe HTTPS on PC QR window).';
+  function attachMicStream(stream){
+    micStarting=false;
+    if(!allowMic || !running){
+      try{ stream.getTracks().forEach(function(t){t.stop();}); }catch(e){}
+      setIosAudioSession('playback');
+      updateMicUi(false);
       return;
     }
-    unlockAudio();
-    navigator.mediaDevices.getUserMedia({
-      audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}
-    }).then(function(stream){
-      if(!allowMic){
-        try{ stream.getTracks().forEach(function(t){t.stop();}); }catch(e){}
-        updateMicUi(false);
-        return;
-      }
-      micStream=stream;
-      micOn=true;
+    setIosAudioSession('play-and-record');
+    ensureAudioContext();
+    if(ctx && ctx.state!=='running'){
+      try{ var rp=ctx.resume(); if(rp && rp.then) rp.then(refreshMainButton).catch(function(){}); }catch(e){}
+    }
+    micStream=stream;
+    micOn=true;
+    try{
       micSrc=ctx.createMediaStreamSource(stream);
       micProc=ctx.createScriptProcessor(2048, 1, 1);
       micMute=ctx.createGain();
@@ -3172,23 +3182,63 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       micMute.connect(ctx.destination);
       if(ws && ws.readyState===1) ws.send(JSON.stringify({t:'mic', on:true}));
       updateMicUi(false);
+      setTimeout(function(){
+        if(running && micOn){
+          setIosAudioSession('play-and-record');
+          if(ctx && ctx.state!=='running'){
+            try{ var r2=ctx.resume(); if(r2 && r2.then) r2.then(refreshMainButton).catch(function(){}); }catch(e){}
+          }
+          if(iosKeepAlive){ try{ var kp=iosKeepAlive.play(); if(kp && kp.catch) kp.catch(function(){}); }catch(e){} }
+        }
+      }, 220);
+    }catch(ex){
+      stopMic();
+      stats.textContent='Mic setup error: '+(ex && ex.message ? ex.message : 'audio graph error');
+    }
+  }
+
+  function startMic(){
+    if(!allowMic){ updateMicUi(false); return; }
+    if(micOn || micStarting) return;
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      stats.textContent='Phone Mic needs Safe HTTPS URL (enable Safe HTTPS on PC QR window).';
+      return;
+    }
+    micStarting=true;
+    setIosAudioSession('play-and-record');
+    unlockAudio();
+    updateMicUi(false);
+    navigator.mediaDevices.getUserMedia({
+      audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}
+    }).then(attachMicStream).catch(function(err){
+      if(err && (err.name==='OverconstrainedError' || err.name==='ConstraintNotSatisfiedError')){
+        return navigator.mediaDevices.getUserMedia({audio:true}).then(attachMicStream);
+      }
+      throw err;
     }).catch(function(err){
+      micStarting=false;
       micOn=false;
+      setIosAudioSession('playback');
       updateMicUi(false);
-      stats.textContent='Mic permission denied or unavailable: '+(err && err.message ? err.message : 'blocked');
+      stats.textContent='Mic blocked/unavailable: allow Safari Microphone access or check Safe HTTPS ('+(err && err.message ? err.message : 'blocked')+').';
     });
   }
 
   function stopMic(){
+    micStarting=false;
     micOn=false;
     if(micProc){ try{micProc.disconnect();}catch(e){} micProc=null; }
     if(micSrc){ try{micSrc.disconnect();}catch(e){} micSrc=null; }
     if(micMute){ try{micMute.disconnect();}catch(e){} micMute=null; }
     if(micStream){ try{micStream.getTracks().forEach(function(t){t.stop();});}catch(e){} micStream=null; }
+    setIosAudioSession('playback');
+    if(running && ctx && ctx.state!=='running'){
+      try{ var r=ctx.resume(); if(r && r.then) r.then(refreshMainButton).catch(function(){}); }catch(e){}
+    }
     if(ws && ws.readyState===1){ try{ws.send(JSON.stringify({t:'mic', on:false}));}catch(e){} }
     updateMicUi(false);
   }
-  micBtn.onclick=function(){ if(micOn) stopMic(); else startMic(); };
+  micBtn.onclick=function(){ if(micOn) stopMic(); else if(!micStarting) startMic(); };
 
   function onAudioProcess(ev){
     var out0=ev.outputBuffer.getChannelData(0);
@@ -3297,7 +3347,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
         if(typeof d.hasHttps==='boolean') hasHttps=d.hasHttps;
         if(typeof d.buf==='number') targetBufMs=d.buf;
         if(!eqCustom && typeof d.eq==='number'){ eq.value=String(d.eq); applyEq(d.eq); }
-        updateMicUi(false);
+        updateMicUi(micOn && (performance.now() < micHoldUntil));
         if(d.t==='welcome'){
           if(allowMic && location.search.indexOf('mic=1')>=0 && !micOn && ctx && ctx.state==='running'){
             startMic();
