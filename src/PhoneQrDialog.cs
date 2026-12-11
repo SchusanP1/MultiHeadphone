@@ -22,10 +22,13 @@ namespace MultiHeadphone
         Label urlLbl;
         ActionButton copyBtn;
         Label countLbl;
+        CheckBox selectAllChk;
         ListBox clientsList;
         ActionButton syncOneBtn;
         ActionButton syncAllBtn;
         List<PhoneClientInfo> displayedClients = new List<PhoneClientInfo>();
+        readonly HashSet<string> checkedClientIds = new HashSet<string>(StringComparer.Ordinal);
+        bool suppressSelectAll;
         Label eqLbl;
         ComboBox eqCombo;
         Label bufLbl;
@@ -149,6 +152,29 @@ namespace MultiHeadphone
             countLbl.BackColor = Theme.Bg;
             countLbl.Font = Theme.Font(9.0f, FontStyle.Bold);
 
+            selectAllChk = new CheckBox();
+            selectAllChk.Text = "Select All";
+            selectAllChk.AutoSize = false;
+            selectAllChk.CheckAlign = ContentAlignment.MiddleLeft;
+            selectAllChk.ForeColor = Theme.Text;
+            selectAllChk.BackColor = Theme.Bg;
+            selectAllChk.Font = Theme.Font(8.5f, FontStyle.Bold);
+            selectAllChk.CheckedChanged += delegate
+            {
+                if (suppressSelectAll) return;
+                if (selectAllChk.Checked)
+                {
+                    for (int i = 0; i < displayedClients.Count; i++)
+                        checkedClientIds.Add(displayedClients[i].Id);
+                }
+                else
+                {
+                    checkedClientIds.Clear();
+                }
+                UpdateSyncSelectedButtonText();
+                clientsList.Invalidate();
+            };
+
             clientsList = new ListBox();
             clientsList.BackColor = Theme.Card;
             clientsList.ForeColor = Theme.Text;
@@ -157,6 +183,7 @@ namespace MultiHeadphone
             clientsList.DrawMode = DrawMode.OwnerDrawFixed;
             clientsList.ItemHeight = 24;
             clientsList.DrawItem += DrawClientListItem;
+            clientsList.MouseDown += OnClientsListMouseDown;
 
             syncOneBtn = new ActionButton();
             syncOneBtn.Text = "Sync Selected";
@@ -169,18 +196,43 @@ namespace MultiHeadphone
             syncOneBtn.TextStyle = FontStyle.Bold;
             syncOneBtn.Click += delegate
             {
+                List<PhoneClientInfo> chosenList = new List<PhoneClientInfo>();
+                for (int i = 0; i < displayedClients.Count; i++)
+                {
+                    if (checkedClientIds.Contains(displayedClients[i].Id))
+                        chosenList.Add(displayedClients[i]);
+                }
+
+                if (chosenList.Count > 0)
+                {
+                    if (chosenList.Count == displayedClients.Count)
+                    {
+                        server.TriggerClientResync(null);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < chosenList.Count; i++)
+                            server.TriggerClientResync(chosenList[i].Id);
+                    }
+                    noteLbl.ForeColor = Theme.Good;
+                    noteLbl.Text = (chosenList.Count == 1)
+                        ? ("Syncing Phone " + chosenList[0].SlotNumber + " (" + (chosenList[0].DeviceName ?? chosenList[0].RemoteIp) + ")...")
+                        : ("Syncing " + chosenList.Count + " selected phone(s)...");
+                    return;
+                }
+
                 int idx = clientsList.SelectedIndex;
                 if (idx >= 0 && idx < displayedClients.Count)
                 {
                     PhoneClientInfo chosen = displayedClients[idx];
                     server.TriggerClientResync(chosen.Id);
                     noteLbl.ForeColor = Theme.Good;
-                    noteLbl.Text = "Syncing " + (chosen.DeviceName ?? chosen.RemoteIp) + "...";
+                    noteLbl.Text = "Syncing Phone " + chosen.SlotNumber + " (" + (chosen.DeviceName ?? chosen.RemoteIp) + ")...";
                 }
                 else
                 {
                     noteLbl.ForeColor = Theme.Warn;
-                    noteLbl.Text = "Select a connected phone from the list first (or click Sync All Phones).";
+                    noteLbl.Text = "Tick one or more phones (or click Select All) to sync.";
                 }
             };
 
@@ -195,6 +247,11 @@ namespace MultiHeadphone
             syncAllBtn.TextStyle = FontStyle.Bold;
             syncAllBtn.Click += delegate
             {
+                for (int i = 0; i < displayedClients.Count; i++)
+                    checkedClientIds.Add(displayedClients[i].Id);
+                SyncSelectAllCheckState();
+                UpdateSyncSelectedButtonText();
+                clientsList.Invalidate();
                 server.TriggerClientResync(null);
                 noteLbl.ForeColor = Theme.Good;
                 noteLbl.Text = "Syncing all connected phones (" + displayedClients.Count + ")...";
@@ -389,7 +446,7 @@ namespace MultiHeadphone
             Controls.AddRange(new Control[]
             {
                 hdr, adapterCombo, qrCard, urlLbl, copyBtn,
-                countLbl, clientsList, syncOneBtn, syncAllBtn,
+                countLbl, selectAllChk, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
                 offLbl, offsetSlider, offsetValLbl,
@@ -424,7 +481,8 @@ namespace MultiHeadphone
             copyBtn.Bounds = new Rectangle(pad + innerW - 88, y - 1, 88, 28);
             y += 32;
 
-            countLbl.Bounds = new Rectangle(pad, y, innerW, 20);
+            countLbl.Bounds = new Rectangle(pad, y, innerW - 92, 20);
+            selectAllChk.Bounds = new Rectangle(pad + innerW - 88, y, 88, 20);
             y += 24;
 
             clientsList.Bounds = new Rectangle(pad, y, innerW, listH);
@@ -623,6 +681,50 @@ namespace MultiHeadphone
             firewallBtn.Invalidate();
         }
 
+        void OnClientsListMouseDown(object sender, MouseEventArgs e)
+        {
+            if (displayedClients.Count == 0) return;
+            int idx = clientsList.IndexFromPoint(e.Location);
+            if (idx < 0 || idx >= displayedClients.Count) return;
+
+            string id = displayedClients[idx].Id;
+            if (!checkedClientIds.Remove(id))
+                checkedClientIds.Add(id);
+
+            SyncSelectAllCheckState();
+            UpdateSyncSelectedButtonText();
+            clientsList.Invalidate();
+        }
+
+        void SyncSelectAllCheckState()
+        {
+            if (selectAllChk == null) return;
+            bool allChecked = displayedClients.Count > 0;
+            for (int i = 0; i < displayedClients.Count; i++)
+            {
+                if (!checkedClientIds.Contains(displayedClients[i].Id))
+                {
+                    allChecked = false;
+                    break;
+                }
+            }
+            suppressSelectAll = true;
+            selectAllChk.Checked = allChecked;
+            suppressSelectAll = false;
+        }
+
+        void UpdateSyncSelectedButtonText()
+        {
+            if (syncOneBtn == null) return;
+            int cnt = 0;
+            for (int i = 0; i < displayedClients.Count; i++)
+            {
+                if (checkedClientIds.Contains(displayedClients[i].Id)) cnt++;
+            }
+            syncOneBtn.Text = (cnt > 0) ? ("Sync Selected (" + cnt + ")") : "Sync Selected";
+            syncOneBtn.Invalidate();
+        }
+
         void DrawClientListItem(object sender, DrawItemEventArgs e)
         {
             if (e.Index < 0 || e.Index >= clientsList.Items.Count) return;
@@ -641,6 +743,19 @@ namespace MultiHeadphone
             }
 
             PhoneClientInfo c = displayedClients[e.Index];
+            bool isChecked = checkedClientIds.Contains(c.Id);
+            Rectangle cbRect = new Rectangle(e.Bounds.X + 6, e.Bounds.Y + (e.Bounds.Height - 15) / 2, 15, 15);
+            using (SolidBrush cbBg = new SolidBrush(isChecked ? Theme.TestActiveBg : Theme.WindowBg))
+                e.Graphics.FillRectangle(cbBg, cbRect);
+            using (Pen cbPen = new Pen(isChecked ? Theme.Good : Theme.CardBorder, 1f))
+                e.Graphics.DrawRectangle(cbPen, cbRect.X, cbRect.Y, cbRect.Width - 1, cbRect.Height - 1);
+            if (isChecked)
+            {
+                using (Font chkFont = Theme.Font(8.5f, FontStyle.Bold))
+                    TextRenderer.DrawText(e.Graphics, "\u2713", chkFont, cbRect, Color.White,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+
             string name = !string.IsNullOrEmpty(c.DeviceName) ? c.DeviceName : "Phone";
             string rttStr = c.RttMs > 0 ? ("RTT " + Math.Round(c.RttMs) + " ms") : "syncing...";
             string mainText = "Phone " + c.SlotNumber + "  \u2022  " + name + "  [" + c.RemoteIp + "]  \u2022  " + rttStr;
@@ -650,7 +765,7 @@ namespace MultiHeadphone
 
             Color mainColor = c.IsSpeaking ? Theme.Good : Theme.Text;
             TextRenderer.DrawText(e.Graphics, mainText, clientsList.Font,
-                new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(40, e.Bounds.Width - rightReserve - 8), e.Bounds.Height),
+                new Rectangle(e.Bounds.X + 28, e.Bounds.Y, Math.Max(40, e.Bounds.Width - rightReserve - 30), e.Bounds.Height),
                 mainColor, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
             if (!string.IsNullOrEmpty(micTag))
@@ -673,17 +788,25 @@ namespace MultiHeadphone
             countLbl.Text = "Connected: " + list.Count + " / " + PhoneStreamServer.MaxClients + " phones  \u2022  Port " + server.Port;
 
             StringBuilder sig = new StringBuilder();
+            HashSet<string> liveIds = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < list.Count; i++)
             {
                 PhoneClientInfo c = list[i];
+                liveIds.Add(c.Id);
                 sig.Append(c.Id).Append('#').Append(c.SlotNumber).Append('|')
                    .Append(c.DeviceName).Append('|').Append(c.RemoteIp).Append('|')
                    .Append(Math.Round(c.RttMs)).Append('|')
                    .Append(c.MicEnabled ? '1' : '0').Append(c.IsSpeaking ? 'S' : '_').Append(';');
             }
+            checkedClientIds.IntersectWith(liveIds);
+
             string newSig = sig.ToString();
             if (string.Equals(newSig, lastClientsSig, StringComparison.Ordinal) && clientsList.Items.Count > 0)
+            {
+                SyncSelectAllCheckState();
+                UpdateSyncSelectedButtonText();
                 return;
+            }
             lastClientsSig = newSig;
 
             string prevId = null;
@@ -713,6 +836,8 @@ namespace MultiHeadphone
             }
             if (restoreIdx >= 0) clientsList.SelectedIndex = restoreIdx;
             clientsList.EndUpdate();
+            SyncSelectAllCheckState();
+            UpdateSyncSelectedButtonText();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
