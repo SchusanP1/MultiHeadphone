@@ -27,6 +27,7 @@ namespace MultiHeadphone
         const string StartupRunName = "MultiHeadphone";
 
         readonly AudioEngine engine = new AudioEngine();
+        readonly PhoneStreamServer phoneServer = new PhoneStreamServer();
         readonly List<AudioDeviceInfo> renderDevices = new List<AudioDeviceInfo>();
         readonly List<AudioDeviceInfo> captureDevices = new List<AudioDeviceInfo>();
         readonly List<OutputSlotConfig> slots = new List<OutputSlotConfig>();
@@ -48,7 +49,9 @@ namespace MultiHeadphone
 
         ActionButton testBtn;
         ActionButton syncBtn;
+        ActionButton phonesBtn;
         ActionButton shareBtn;
+        PhoneQrDialog qrDialog;
 
         Panel cardsPanel;
         CheckBox launchAtStartupChk;
@@ -63,9 +66,11 @@ namespace MultiHeadphone
         NotifyIcon tray;
         ToolStripMenuItem trayShareItem;
         ToolStripMenuItem trayTestItem;
+        ToolStripMenuItem trayQrItem;
         ToolStripMenuItem trayAutoSyncItem;
         System.Windows.Forms.Timer taskbarTimer;
         System.Windows.Forms.Timer bgAutoSyncTimer;
+        System.Windows.Forms.Timer connectSyncTimer;
         System.Windows.Forms.Timer saveTimer;
         string virtualSpeakerId;
         string previousDefaultId;
@@ -125,6 +130,31 @@ namespace MultiHeadphone
             LoadDevicesAndSettings();
             RebuildOutputControls();
             UpdateButtons();
+
+            try
+            {
+                phoneServer.Start(engine, PhoneStreamServer.DefaultPort);
+            }
+            catch { }
+            phoneServer.ClientsChanged += delegate
+            {
+                if (IsDisposed) return;
+                try { BeginInvoke(new Action(delegate { UpdatePhoneCountLabel(); })); } catch { }
+            };
+            UpdatePhoneCountLabel();
+
+            connectSyncTimer = new System.Windows.Forms.Timer();
+            connectSyncTimer.Interval = 800;
+            connectSyncTimer.Tick += delegate
+            {
+                connectSyncTimer.Stop();
+                if (engine.IsSharing && !isAutoSyncing && !engine.IsTesting && CountConnectedOutputSlots() >= 2)
+                {
+                    pendingAutoSync = false;
+                    RunLiveAutoSync(true);
+                }
+            };
+
             StartTaskbarWatcher();
             bgAutoSyncTimer = new System.Windows.Forms.Timer();
             bgAutoSyncTimer.Interval = 600000; // every 10 minutes
@@ -184,6 +214,12 @@ namespace MultiHeadphone
             {
                 pendingAutoSync = true;
                 RestartSharing();
+            }
+            if (engine.IsSharing && CountConnectedOutputSlots() >= 2 && connectSyncTimer != null)
+            {
+                connectSyncTimer.Stop();
+                connectSyncTimer.Interval = 1200;
+                connectSyncTimer.Start();
             }
         }
 
@@ -418,8 +454,7 @@ namespace MultiHeadphone
             linkVolumesChk.BackColor = Theme.Bg;
             linkVolumesChk.CheckedChanged += delegate { if (!suppressEvents) SaveSettings(); };
 
-            // TEST & SYNC AUDIO side-by-side right above Share Audio
-            int halfW = (InnerW - 10) / 2;
+            // TEST, SYNC AUDIO & QR PHONES side-by-side right above Share Audio (InnerW = 436)
             testBtn = new ActionButton();
             testBtn.Text = "Test";
             testBtn.FillColor = Theme.InputBg;
@@ -428,7 +463,7 @@ namespace MultiHeadphone
             testBtn.BorderColor = Theme.CardBorder;
             testBtn.Radius = 2;
             testBtn.FontSize = 9.5f;
-            testBtn.Size = new Size(halfW, 32);
+            testBtn.Size = new Size(104, 32);
             testBtn.Click += delegate { ToggleTest(); };
 
             syncBtn = new ActionButton();
@@ -440,8 +475,20 @@ namespace MultiHeadphone
             syncBtn.Radius = 2;
             syncBtn.FontSize = 9.5f;
             syncBtn.TextStyle = FontStyle.Bold;
-            syncBtn.Size = new Size(InnerW - halfW - 10, 32);
+            syncBtn.Size = new Size(154, 32);
             syncBtn.Click += delegate { RunAutoSync(); };
+
+            phonesBtn = new ActionButton();
+            phonesBtn.Text = "QR Phones (0)";
+            phonesBtn.FillColor = Theme.InputBg;
+            phonesBtn.HoverColor = Theme.InputHover;
+            phonesBtn.TextColor = Theme.Good;
+            phonesBtn.BorderColor = Theme.CardBorder;
+            phonesBtn.Radius = 2;
+            phonesBtn.FontSize = 9.25f;
+            phonesBtn.TextStyle = FontStyle.Bold;
+            phonesBtn.Size = new Size(InnerW - 274, 32);
+            phonesBtn.Click += delegate { ShowQrDialog(); };
 
             // SHARE AUDIO primary button
             shareBtn = new ActionButton();
@@ -529,7 +576,7 @@ namespace MultiHeadphone
                 btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
                 mixerLbl, mixerCombo, boostChk,
                 outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
-                testBtn, syncBtn, shareBtn, cardsPanel, launchAtStartupChk, autoSyncBgChk,
+                testBtn, syncBtn, phonesBtn, shareBtn, cardsPanel, launchAtStartupChk, autoSyncBgChk,
                 statusDot, statusText, versionLbl, quitBtn
             });
         }
@@ -553,6 +600,9 @@ namespace MultiHeadphone
             trayTestItem = new ToolStripMenuItem("Test Sync");
             trayTestItem.Click += delegate { ToggleTest(); };
 
+            trayQrItem = new ToolStripMenuItem("QR Code - Connect Phones");
+            trayQrItem.Click += delegate { RestoreFromTray(); ShowQrDialog(); };
+
             trayAutoSyncItem = new ToolStripMenuItem("Auto-Sync in Background");
             trayAutoSyncItem.CheckOnClick = true;
             trayAutoSyncItem.Checked = autoSyncBgChk.Checked;
@@ -568,6 +618,7 @@ namespace MultiHeadphone
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(trayShareItem);
             menu.Items.Add(trayTestItem);
+            menu.Items.Add(trayQrItem);
             menu.Items.Add(trayAutoSyncItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
@@ -616,7 +667,10 @@ namespace MultiHeadphone
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemThemeChanged;
             if (taskbarTimer != null) { taskbarTimer.Stop(); taskbarTimer.Dispose(); }
             if (bgAutoSyncTimer != null) { bgAutoSyncTimer.Stop(); bgAutoSyncTimer.Dispose(); }
+            if (connectSyncTimer != null) { connectSyncTimer.Stop(); connectSyncTimer.Dispose(); }
             if (saveTimer != null) { if (saveTimer.Enabled) WriteSettingsToDisk(); saveTimer.Stop(); saveTimer.Dispose(); }
+            if (qrDialog != null && !qrDialog.IsDisposed) { try { qrDialog.Close(); } catch { } }
+            phoneServer.Dispose();
             engine.Dispose();
             RestoreRealSpeakerIfNeeded();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
@@ -665,6 +719,7 @@ namespace MultiHeadphone
             showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Bg;
             linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Bg;
             launchAtStartupChk.ForeColor = Theme.Text; launchAtStartupChk.BackColor = Theme.Bg;
+            autoSyncBgChk.ForeColor = Theme.Text; autoSyncBgChk.BackColor = Theme.Bg;
             sourceCombo.BackColor = Theme.WindowBg; sourceCombo.ForeColor = Theme.Text;
             dropdownsPanel.BackColor = Theme.Bg;
             cardsPanel.BackColor = Theme.Bg;
@@ -675,6 +730,7 @@ namespace MultiHeadphone
             refreshBtn.FillColor = Theme.InputBg; refreshBtn.HoverColor = Theme.InputHover; refreshBtn.TextColor = Theme.Text; refreshBtn.BorderColor = Theme.CardBorder;
             addDeviceBtn.FillColor = Theme.InputBg; addDeviceBtn.HoverColor = Theme.InputHover; addDeviceBtn.TextColor = Theme.Text; addDeviceBtn.BorderColor = Theme.CardBorder;
             syncBtn.FillColor = Theme.InputBg; syncBtn.HoverColor = Theme.InputHover; syncBtn.TextColor = Theme.Accent; syncBtn.BorderColor = Theme.CardBorder;
+            phonesBtn.FillColor = Theme.InputBg; phonesBtn.HoverColor = Theme.InputHover; phonesBtn.TextColor = Theme.Good; phonesBtn.BorderColor = Theme.CardBorder;
             quitBtn.FillColor = Theme.InputBg; quitBtn.HoverColor = Theme.StopBg; quitBtn.TextColor = Theme.Text; quitBtn.BorderColor = Theme.CardBorder;
 
             RebuildOutputControls();
@@ -734,6 +790,12 @@ namespace MultiHeadphone
             {
                 pendingAutoSync = true;
                 RestartSharing();
+                if (CountConnectedOutputSlots() >= 2 && connectSyncTimer != null)
+                {
+                    connectSyncTimer.Stop();
+                    connectSyncTimer.Interval = 800;
+                    connectSyncTimer.Start();
+                }
             }
         }
 
@@ -973,7 +1035,8 @@ namespace MultiHeadphone
 
             y += 40;
             testBtn.Location = new Point(Pad, y);
-            syncBtn.Location = new Point(Pad + testBtn.Width + 10, y);
+            syncBtn.Location = new Point(Pad + 112, y);
+            phonesBtn.Location = new Point(Pad + 274, y);
 
             y += 42;
             shareBtn.Location = new Point(Pad, y);
@@ -1280,70 +1343,70 @@ namespace MultiHeadphone
             UpdateButtons();
         }
 
+        void UpdatePhoneCountLabel()
+        {
+            int c = phoneServer.ConnectedCount;
+            if (phonesBtn != null)
+            {
+                phonesBtn.Text = "QR Phones (" + c + ")";
+                phonesBtn.Invalidate();
+            }
+            if (trayQrItem != null)
+            {
+                trayQrItem.Text = "QR Code - Connect Phones (" + c + ")";
+            }
+        }
+
+        void ShowQrDialog()
+        {
+            if (qrDialog != null && !qrDialog.IsDisposed)
+            {
+                qrDialog.BringToFront();
+                qrDialog.Activate();
+                return;
+            }
+            qrDialog = new PhoneQrDialog(phoneServer, delegate { SaveSettings(); });
+            qrDialog.Show(this);
+        }
+
         void RunAutoSync()
         {
             if (isAutoSyncing) return;
-            isAutoSyncing = true;
-            bool wasSharing = engine.IsSharing;
-            engine.Stop();
-            UpdateButtons();
-            SetStatus(Theme.Accent, "Sync Audio: starting acoustic measurement...");
-
-            List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
-            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
+            if (!engine.IsSharing)
             {
-                AutoSyncResult result = AutoSync.MeasureAndCompute(engine, snapshot, delegate(string msg)
+                ToggleShare();
+                if (!engine.IsSharing) return;
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 350;
+                t.Tick += delegate
                 {
-                    if (!IsDisposed)
-                    {
-                        try { BeginInvoke(new Action(delegate { SetStatus(Theme.Accent, msg); })); } catch { }
-                    }
-                });
-
-                if (!IsDisposed)
-                {
-                    try
-                    {
-                        BeginInvoke(new Action(delegate
-                        {
-                            isAutoSyncing = false;
-                            if (result.Success && result.DelaysMs != null)
-                            {
-                                for (int i = 0; i < Math.Min(slots.Count, result.DelaysMs.Length); i++)
-                                    slots[i].LatencyMs = result.DelaysMs[i];
-                                RebuildCardsOnly();
-                                SaveSettings();
-                                SetStatus(Theme.Good, result.Message);
-                            }
-                            else
-                            {
-                                SetStatus(Theme.Warn, result.Message ?? "Sync Audio failed.");
-                            }
-                            if (wasSharing)
-                            {
-                                RestartSharing();
-                                if (result.Success) SetStatus(Theme.Good, result.Message);
-                            }
-                            UpdateButtons();
-                        }));
-                    }
-                    catch { }
-                }
-            }));
-            t.IsBackground = true;
-            t.Start();
+                    t.Stop();
+                    t.Dispose();
+                    RunLiveAutoSync(false);
+                };
+                t.Start();
+                return;
+            }
+            RunLiveAutoSync(false);
         }
 
         void RunBackgroundAutoSync()
         {
+            RunLiveAutoSync(true);
+        }
+
+        void RunLiveAutoSync(bool isBackground)
+        {
             if (isAutoSyncing || !engine.IsSharing) return;
             isAutoSyncing = true;
             UpdateButtons();
+            if (!isBackground)
+                SetStatus(Theme.Accent, "Syncing live (music keeps playing)...");
 
             List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
             System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
             {
-                AutoSyncResult result = AutoSync.MeasureLiveInBackground(engine, snapshot, delegate(string msg)
+                AutoSyncResult result = AutoSync.MeasureLiveFast(engine, snapshot, delegate(string msg)
                 {
                     if (!IsDisposed)
                     {
@@ -1360,10 +1423,11 @@ namespace MultiHeadphone
                             isAutoSyncing = false;
                             if (result.Success && result.DelaysMs != null)
                             {
+                                int threshold = isBackground ? 3 : 1;
                                 bool changed = false;
                                 for (int i = 0; i < Math.Min(slots.Count, result.DelaysMs.Length); i++)
                                 {
-                                    if (Math.Abs(slots[i].LatencyMs - result.DelaysMs[i]) >= 3)
+                                    if (Math.Abs(slots[i].LatencyMs - result.DelaysMs[i]) >= threshold)
                                     {
                                         slots[i].LatencyMs = result.DelaysMs[i];
                                         changed = true;
@@ -1382,7 +1446,7 @@ namespace MultiHeadphone
                             }
                             else if (!string.IsNullOrEmpty(result.Message))
                             {
-                                SetStatus(Theme.Muted, result.Message);
+                                SetStatus(isBackground ? Theme.Muted : Theme.Warn, result.Message);
                             }
                             UpdateButtons();
                         }));
@@ -1477,6 +1541,21 @@ namespace MultiHeadphone
                         {
                             autoSyncBgChk.Checked = (v != "0");
                             if (trayAutoSyncItem != null) trayAutoSyncItem.Checked = autoSyncBgChk.Checked;
+                        }
+                        else if (k == "PhoneBufferMs")
+                        {
+                            int pb;
+                            if (int.TryParse(v, out pb) && pb >= 80 && pb <= 400) phoneServer.TargetBufferMs = pb;
+                        }
+                        else if (k == "PhoneSyncOffsetMs")
+                        {
+                            int po;
+                            if (int.TryParse(v, out po) && po >= -200 && po <= 200) phoneServer.SyncOffsetMs = po;
+                        }
+                        else if (k == "PhoneDefaultTone")
+                        {
+                            int pt;
+                            if (int.TryParse(v, out pt) && pt >= 0 && pt <= 6) phoneServer.DefaultToneMode = pt;
                         }
                         else if (k == "VolumeMixer")
                         {
@@ -1590,6 +1669,9 @@ namespace MultiHeadphone
                 sb.AppendLine("ShowAll=" + (showAllChk.Checked ? "1" : "0"));
                 sb.AppendLine("StartupConfigured=" + (launchAtStartupChk.Checked ? "1" : "0"));
                 sb.AppendLine("AutoSyncBackground=" + (autoSyncBgChk.Checked ? "1" : "0"));
+                sb.AppendLine("PhoneBufferMs=" + phoneServer.TargetBufferMs);
+                sb.AppendLine("PhoneSyncOffsetMs=" + phoneServer.SyncOffsetMs);
+                sb.AppendLine("PhoneDefaultTone=" + phoneServer.DefaultToneMode);
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
                 sb.AppendLine("SlotCount=" + slots.Count);
                 for (int i = 0; i < slots.Count; i++)

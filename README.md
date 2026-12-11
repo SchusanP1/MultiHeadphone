@@ -2,9 +2,9 @@
 
 ![MultiHeadphone Hero Banner](assets/hero-banner.png)
 
-**MultiHeadphone** is a free, lightweight, open-source Windows 10/11 audio router, splitter, and acoustic synchronizer that lets you **link audio**, **mix audio**, and **auto-sync audio** across **2 to 4 headphones or speakers simultaneously** — wired, AUX, USB DAC, Bluetooth, phone speakers, or virtual speakers — with **ultra-low latency**, **per-device Bass & Treble Equalizer**, **ultrasonic background AutoSync**, and **Left / Right / Mono / Stereo routing**.
+**MultiHeadphone** is a free, lightweight, open-source Windows 10/11 audio router, splitter, and acoustic synchronizer that lets you **link audio**, **mix audio**, and **auto-sync audio** across **2 to 4 wired/Bluetooth speakers AND 20+ Wi-Fi phones simultaneously (via QR code)** — with **ultra-low latency**, **per-device Bass & Treble Equalizer**, **fast (~2s) non-pausing ultrasonic AutoSync**, and **Left / Right / Mono / Stereo routing**.
 
-> **Keywords:** Windows multi-output audio, dual headphones Windows 11, play audio on 2 Bluetooth speakers at once, sync Bluetooth speaker delay, acoustic AutoSync, ultrasonic audio sync, per-device bass treble equalizer, Marshall MacBook bass EQ, 4 speakers stereo Windows.
+> **Keywords:** Windows multi-output audio, dual headphones Windows 11, connect 20 phones via QR code Wi-Fi speaker, play audio on multiple phones at once, sync Bluetooth speaker delay, acoustic AutoSync, ultrasonic audio sync, per-device bass treble equalizer, Marshall MacBook bass EQ, 4 speakers stereo Windows.
 
 ---
 
@@ -12,8 +12,9 @@
 
 ![MultiHeadphone Core Capabilities](assets/features-overview.png)
 
-- **Link Audio to 2–4 Devices Simultaneously** — Stream Windows audio at the exact same time to up to 4 output devices (laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or mobile speakers).
-- **1-Click Acoustic AutoSync + Inaudible Background Auto-Sync** — Uses your PC's microphone and near-ultrasonic (`17.8–19.6 kHz`) chirp cross-correlation to measure and eliminate delay between speakers automatically. Keeps re-syncing quietly in the background every 10 minutes **without pausing or stopping your music** and without audible beeps.
+- **QR Code Wi-Fi Streaming to 20+ Phones (Zero App Install)** — Click **QR Phones** to display a single QR code that any number of Android or iPhone guests (up to 64 phones) can scan in Chrome/Safari to join as synchronized live Wi-Fi speakers—auto-synced in under 250 ms via WebSocket timestamps (completely immune to room/crowd noise), with independent phone Volume, Bass/Treble EQ, and Left/Right/Mono/Stereo routing.
+- **Link Audio to 2–4 PC Devices Simultaneously** — Stream Windows audio at the exact same time to up to 4 output devices (laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or mobile speakers).
+- **Fast (~2s) Non-Pausing Acoustic AutoSync (Noise-Immune Dual-Band)** — Clicking **Sync Audio** (or connecting a new device) syncs in ~2 seconds **without pausing or muting your music**. Primary pass uses inaudible near-ultrasonic (`17.6–19.6 kHz`) chirps above crowd/music noise, with an automatic high-frequency (`13.8–15.8 kHz`) fallback for older Bluetooth codecs—plus automatic background re-sync every 10 minutes.
 - **Per-Device Sound & Equalizer Profiles (7 Modes)** — Choose an independent EQ profile right below each speaker's name (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal (Clear Dialogue)**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can route deep punchy bass to one speaker and crisp treble to another.
 - **Distortion-Free Dynamic Volume Booster** — Smooth envelope-following loudness maximizer that boosts quiet and mid-level audio cleanly without clipping or crumbling.
 - **No Delay / Low-Latency WASAPI Engine** — Built on native Windows WASAPI (`Pro Audio` MMCSS + 1 ms multimedia timer) for crisp, zero-crackle playback and manual millisecond fine-tuning.
@@ -71,10 +72,15 @@ Right beside each device name (A, B, C, D) is a 4-button bar:
 
 Wireless or virtual speakers can have a slight delay compared to wired speakers. You have two easy ways to sync them:
 
-### Automatic Sync (1 Click + Ultrasonic Background Auto-Sync)
+### Automatic Sync (~2s, Never Pauses Music)
 1. Turn up your speakers so your PC's microphone can hear them.
-2. Click **Sync Audio** for an initial quiet acoustic calibration using near-ultrasonic (`17.8–19.6 kHz`) chirps.
-3. Keep **Auto-sync in background** checked so MultiHeadphone automatically re-checks and corrects Bluetooth/wireless clock drift every 10 minutes using inaudible ultrasonic chirps **without stopping or muting your music**.
+2. Click **Sync Audio** — MultiHeadphone measures and aligns all speakers in ~2 seconds **while your music keeps playing uninterrupted**, using near-ultrasonic (`17.6–19.6 kHz`) chirps (with an automatic `13.8–15.8 kHz` fallback if needed in loud rooms or older Bluetooth devices).
+3. MultiHeadphone also **auto-syncs automatically as soon as a new output device connects** and re-checks every 10 minutes when **Auto-sync in background** is checked.
+
+### Connect 20+ Phones via QR Code (No App Needed)
+1. Click **QR Phones** (next to **Sync Audio**) to show the QR code for your Wi-Fi or Hotspot network.
+2. Every Android or iPhone scans the **exact same QR code** in its camera/browser and taps **Tap to Listen & Auto-Sync** — each phone synchronizes to the host clock in under 250 ms over WebSocket (100% immune to room/event noise).
+3. Use **Default Phone EQ**, **Wi-Fi Buffer** (`120`/`160`/`220 ms`), **Phone Sync Offset**, and **Allow Firewall (Admin)** inside the QR window for multi-router event setups.
 
 ### Per-Device Sound / EQ (Bass, Treble & More)
 Each device card includes a **Sound** dropdown right below the speaker's name with 7 studio-tuned profiles (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can dedicate bass to one speaker and treble to another.

@@ -1137,9 +1137,58 @@ namespace MultiHeadphone
                     bool stale = !testing && (rb.SecondsSinceLastWrite > 0.075);
                     if (stale || rb.WritePosition < baseDelayFrames + avail * rateRatio)
                     {
-                        IntPtr sPtr;
-                        if (render.GetBuffer(avail, out sPtr) == 0)
-                            render.ReleaseBuffer(avail, AudioClientBufferFlags.Silent);
+                        float[] silentChirp = slot.LiveChirpActive ? slot.LiveChirp : null;
+                        if (silentChirp != null)
+                        {
+                            IntPtr sPtr;
+                            if (render.GetBuffer(avail, out sPtr) == 0)
+                            {
+                                try
+                                {
+                                    int nSilent = (int)avail;
+                                    int needBytesSilent = nSilent * wf.BlockAlign;
+                                    if (outBytes.Length < needBytesSilent) outBytes = new byte[needBytesSilent];
+                                    double stepSilent = (outRate > 0) ? ((double)slot.LiveChirpRate / outRate) : 1.0;
+                                    if (slot.LiveChirpPos == 0.0)
+                                    {
+                                        slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
+                                        Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
+                                    }
+                                    float sGain = Math.Max(0.55f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
+                                    int sOff = 0;
+                                    for (int i = 0; i < nSilent; i++)
+                                    {
+                                        float cVal = 0f;
+                                        if (slot.LiveChirpActive)
+                                        {
+                                            int cIdx = (int)slot.LiveChirpPos;
+                                            if (cIdx < silentChirp.Length)
+                                            {
+                                                cVal = silentChirp[cIdx] * 1.15f * sGain;
+                                                if (cVal > 1f) cVal = 1f; else if (cVal < -1f) cVal = -1f;
+                                                slot.LiveChirpPos += stepSilent;
+                                            }
+                                            else
+                                            {
+                                                slot.LiveChirpActive = false;
+                                            }
+                                        }
+                                        EncodeSampleFrame(outBytes, ref sOff, cVal, cVal, outChannels, bytesPerSample, isFloat);
+                                    }
+                                    Marshal.Copy(outBytes, 0, sPtr, needBytesSilent);
+                                }
+                                finally
+                                {
+                                    render.ReleaseBuffer(avail, AudioClientBufferFlags.None);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            IntPtr sPtr;
+                            if (render.GetBuffer(avail, out sPtr) == 0)
+                                render.ReleaseBuffer(avail, AudioClientBufferFlags.Silent);
+                        }
                         locked = false;
                         avgDrift = 0;
                         if (!useEvent) Thread.Sleep(1);
@@ -1435,7 +1484,7 @@ namespace MultiHeadphone
                                 int cIdx = (int)slot.LiveChirpPos;
                                 if (cIdx < liveChirp.Length)
                                 {
-                                    float cVal = liveChirp[cIdx] * 0.85f * Math.Max(0.45f, gain);
+                                    float cVal = liveChirp[cIdx] * 1.15f * Math.Max(0.55f, gain);
                                     oL += cVal;
                                     oR += cVal;
                                     slot.LiveChirpPos += liveChirpStep;
