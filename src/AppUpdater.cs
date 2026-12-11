@@ -18,7 +18,7 @@ namespace MultiHeadphone
 
     internal static class AppUpdater
     {
-        public const string CurrentVersion = "1.4.6";
+        public const string CurrentVersion = "1.4.7";
         const string VersionUrl = "https://raw.githubusercontent.com/SchusanP1/MultiHeadphone/main/version.txt";
         const string ExeDownloadUrl = "https://raw.githubusercontent.com/SchusanP1/MultiHeadphone/main/MultiHeadphone.exe";
         const string RepoPageUrl = "https://github.com/SchusanP1/MultiHeadphone";

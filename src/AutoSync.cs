@@ -76,9 +76,9 @@ namespace MultiHeadphone
             }
 
             const double ultraChirpSec = 0.100;
-            const double ultraF0 = 17200.0;
-            const double ultraF1 = 19000.0;
-            float[] chirp48k = BuildLogChirp(Sr, ultraChirpSec, ultraF0, ultraF1);
+            const double ultraF0 = 18200.0;
+            const double ultraF1 = 19800.0;
+            float[] chirp48k = BuildLogChirp(Sr, ultraChirpSec, ultraF0, ultraF1, 0.22);
 
             Thread feederThread = null;
             Thread micThread = null;
@@ -178,13 +178,13 @@ namespace MultiHeadphone
                     return res;
                 }
 
-                // 5. Analyze the SINGLE continuous recording at full micRate with 16.0 kHz high-pass filter
+                // 5. Analyze the SINGLE continuous recording at full micRate with 17.2 kHz high-pass filter
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
-                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16000.0);
+                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 17200.0);
                 float[] refSin, refCos;
-                BuildLogChirpPair(micRate, ultraChirpSec, ultraF0, ultraF1, 0.16, out refSin, out refCos);
-                refSin = BiquadHighPass2(refSin, micRate, 16000.0);
-                refCos = BiquadHighPass2(refCos, micRate, 16000.0);
+                BuildLogChirpPair(micRate, ultraChirpSec, ultraF0, ultraF1, 0.22, out refSin, out refCos);
+                refSin = BiquadHighPass2(refSin, micRate, 17200.0);
+                refCos = BiquadHighPass2(refCos, micRate, 17200.0);
                 double refEnergy = 0;
                 for (int j = 0; j < refSin.Length; j++) refEnergy += refSin[j] * refSin[j];
 
@@ -288,8 +288,8 @@ namespace MultiHeadphone
 
         /// <summary>
         /// Fast (~2.5s), inaudible ultrasonic acoustic alignment WHILE music continues playing uninterrupted.
-        /// Uses pure 17.2-19.0 kHz ultrasonic sweeps with smooth 120ms Hann envelope so it stays silent to human ears
-        /// while remaining cleanly detectable across laptop speakers/mics and Bluetooth codecs.
+        /// Uses pure 18.2-19.8 kHz ultrasonic sweeps with smooth 120ms Hann envelope so humans hear nothing
+        /// while staying cleanly detectable across hardware mics and quadrature correlation.
         /// </summary>
         public static AutoSyncResult MeasureLiveFast(AudioEngine engine, List<OutputSlotConfig> slots, Action<string> progress)
         {
@@ -335,8 +335,8 @@ namespace MultiHeadphone
             double[] finalLag;
             bool[] finalDet;
             string err1;
-            if (progress != null) progress("Syncing (ultrasonic, music keeps playing)...");
-            MeasureLiveBand(engine, activeSlots, micId, 17200.0, 19000.0, 16000.0, 0.42, out finalLag, out finalDet, out err1);
+            if (progress != null) progress("Syncing (ultrasonic, silent to ears)...");
+            MeasureLiveBand(engine, activeSlots, micId, 18200.0, 19800.0, 17200.0, 0.24, out finalLag, out finalDet, out err1);
             if (!string.IsNullOrEmpty(err1))
             {
                 res.Message = err1;
@@ -351,32 +351,10 @@ namespace MultiHeadphone
                 else missingLetters.Add(((char)('A' + origIndices[i])).ToString());
             }
 
-            string bandTag = "Ultrasonic";
-            if (missingLetters.Count > 0)
-            {
-                if (progress != null) progress("Retrying sync for Bluetooth/high-air (" + string.Join(",", missingLetters.ToArray()) + ")...");
-                double[] lag2;
-                bool[] det2;
-                string err2;
-                MeasureLiveBand(engine, activeSlots, micId, 14800.0, 16300.0, 13800.0, 0.24, out lag2, out det2, out err2);
-                if (string.IsNullOrEmpty(err2))
-                {
-                    int detCount2 = 0;
-                    for (int i = 0; i < n; i++) if (det2[i]) detCount2++;
-                    if (detCount2 > detCount || (detCount2 == detCount && detCount2 >= 2 && detCount < 2))
-                    {
-                        finalLag = lag2;
-                        finalDet = det2;
-                        detCount = detCount2;
-                        bandTag = "High-Air";
-                    }
-                }
-            }
-
             if (detCount < 2)
             {
                 string firstMissing = missingLetters.Count > 0 ? missingLetters[0] : "A";
-                res.Message = "Auto-Sync skipped (could not hear sync on device " + firstMissing + ").";
+                res.Message = "Auto-Sync skipped (could not hear ultrasonic sync on device " + firstMissing + ").";
                 return res;
             }
 
@@ -410,7 +388,7 @@ namespace MultiHeadphone
             }
 
             res.Success = true;
-            res.Message = "Synced [" + bandTag + "]! (" + string.Join(", ", summary.ToArray()) + ")" +
+            res.Message = "Synced [Ultrasonic]! (" + string.Join(", ", summary.ToArray()) + ")" +
                 (skipped.Count > 0 ? (" [skipped: " + string.Join(",", skipped.ToArray()) + "]") : "");
             return res;
         }

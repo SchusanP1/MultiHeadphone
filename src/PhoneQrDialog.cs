@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Threading;
@@ -25,6 +26,7 @@ namespace MultiHeadphone
         Panel qrCard;
         PictureBox qrBox;
         Label qrOffLbl;
+        QrReadyBadge qrReadyBadge;
         Label urlLbl;
         ActionButton copyBtn;
         Label countLbl;
@@ -60,6 +62,43 @@ namespace MultiHeadphone
             public string Label;
             public string Ip;
             public override string ToString() { return Label; }
+        }
+
+        sealed class QrReadyBadge : Control
+        {
+            public bool Ready;
+            public string StatusText = "Not Ready";
+
+            public QrReadyBadge()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+                BackColor = Theme.Bg;
+                Font = Theme.Font(8.25f, FontStyle.Bold);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush bg = new SolidBrush(Theme.Bg))
+                    g.FillRectangle(bg, ClientRectangle);
+
+                string txt = string.IsNullOrEmpty(StatusText) ? (Ready ? "QR Ready" : "Not Ready") : StatusText;
+                Color dotColor = Ready ? Theme.Good : Theme.StopBg;
+                Color txtColor = Ready ? Theme.Good : Theme.Warn;
+
+                Size sz = TextRenderer.MeasureText(txt, Font);
+                int totalW = Math.Min(Width, 14 + sz.Width);
+                int startX = Math.Max(0, Width - totalW);
+                int dotY = (Height - 10) / 2;
+
+                using (SolidBrush dotBr = new SolidBrush(dotColor))
+                    g.FillEllipse(dotBr, startX, dotY, 10, 10);
+
+                TextRenderer.DrawText(g, txt, Font,
+                    new Rectangle(startX + 14, 0, Math.Max(10, Width - startX - 14), Height),
+                    txtColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
         }
 
         public PhoneQrDialog(PhoneStreamServer phoneServer, Action onSettingsChanged)
@@ -221,6 +260,8 @@ namespace MultiHeadphone
             qrOffLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
             qrOffLbl.Visible = false;
             qrCard.Controls.Add(qrOffLbl);
+
+            qrReadyBadge = new QrReadyBadge();
 
             urlLbl = new Label();
             urlLbl.AutoSize = false;
@@ -572,7 +613,7 @@ namespace MultiHeadphone
             Controls.AddRange(new Control[]
             {
                 hdr, qrPowerBtn, adapterCombo, keyLbl, keywordBox, newKeywordBtn, safeHttpsChk,
-                qrCard, urlLbl, copyBtn,
+                qrCard, qrReadyBadge, urlLbl, copyBtn,
                 countLbl, selectAllChk, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
@@ -615,16 +656,19 @@ namespace MultiHeadphone
             newKeywordBtn.Bounds = new Rectangle(pad + 64 + kwW + 6, 65, 46, 22);
             safeHttpsChk.Bounds = new Rectangle(pad + innerW - safeW, 66, safeW, 22);
 
-            // Fixed vertical budget outside QR & clientsList = 424px
-            int availFlex = Math.Max(200, ClientSize.Height - 424);
-            int qrSide = Math.Max(140, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.64)));
-            if (availFlex - qrSide < 72) qrSide = Math.Max(140, availFlex - 72);
+            // Fixed vertical budget outside QR & clientsList = 446px
+            int availFlex = Math.Max(190, ClientSize.Height - 446);
+            int qrSide = Math.Max(136, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.64)));
+            if (availFlex - qrSide < 72) qrSide = Math.Max(136, availFlex - 72);
             int listH = Math.Max(72, availFlex - qrSide);
 
             int y = 96;
             qrCard.Bounds = new Rectangle((ClientSize.Width - qrSide) / 2, y, qrSide, qrSide);
             qrBox.Bounds = new Rectangle(6, 6, Math.Max(32, qrSide - 12), Math.Max(32, qrSide - 12));
-            y += qrSide + 8;
+            y += qrSide + 4;
+
+            qrReadyBadge.Bounds = new Rectangle(pad + innerW - 140, y, 140, 18);
+            y += 22;
 
             urlLbl.Bounds = new Rectangle(pad, y, innerW - 96, 26);
             copyBtn.Bounds = new Rectangle(pad + innerW - 88, y - 1, 88, 28);
@@ -809,6 +853,7 @@ namespace MultiHeadphone
         void UpdateQrPowerUi()
         {
             bool on = server.IsRunning;
+            bool ready = server.IsQrReady;
             if (qrPowerBtn != null)
             {
                 if (on)
@@ -829,10 +874,22 @@ namespace MultiHeadphone
                 }
                 qrPowerBtn.Invalidate();
             }
-            if (qrCard != null) qrCard.BackColor = on ? Color.White : Theme.Card;
-            if (qrBox != null) qrBox.Visible = on;
-            if (qrOffLbl != null) qrOffLbl.Visible = !on;
-            if (copyBtn != null) copyBtn.Enabled = on;
+            if (qrCard != null) qrCard.BackColor = (on && ready) ? Color.White : Theme.Card;
+            if (qrBox != null) qrBox.Visible = (on && ready);
+            if (qrOffLbl != null)
+            {
+                qrOffLbl.Visible = !(on && ready);
+                qrOffLbl.Text = !on
+                    ? "QR Code is OFF\r\nClick 'QR: OFF' at the top to enable"
+                    : "Starting Safe HTTPS server...\r\nWait for the green dot below before scanning";
+            }
+            if (copyBtn != null) copyBtn.Enabled = (on && ready);
+            if (qrReadyBadge != null)
+            {
+                qrReadyBadge.Ready = ready;
+                qrReadyBadge.StatusText = !on ? "Server OFF" : (ready ? "QR Ready" : "Not Ready");
+                qrReadyBadge.Invalidate();
+            }
         }
 
         void UpdateQr()
@@ -844,16 +901,18 @@ namespace MultiHeadphone
                 return;
             }
             UpdateQrPowerUi();
+            if (!server.IsQrReady)
+            {
+                urlLbl.Text = server.SafeHttpsStatus ?? "Connecting Safe HTTPS...";
+                noteLbl.ForeColor = Theme.Accent;
+                noteLbl.Text = server.SafeHttpsStatus ?? "Generating Safe HTTPS link...";
+                return;
+            }
             AdapterChoice ac = adapterCombo.SelectedItem as AdapterChoice;
             string ip = ac != null ? ac.Ip : (!string.IsNullOrEmpty(activeIp) ? activeIp : "127.0.0.1");
             activeIp = ip;
             string url = BuildQrUrl(ip);
             urlLbl.Text = url;
-            if (safeHttpsChk != null && safeHttpsChk.Checked && string.IsNullOrEmpty(server.SafeHttpsUrl))
-            {
-                noteLbl.ForeColor = Theme.Accent;
-                noteLbl.Text = server.SafeHttpsStatus ?? "Generating Safe HTTPS link...";
-            }
             try
             {
                 Image old = qrBox.Image;

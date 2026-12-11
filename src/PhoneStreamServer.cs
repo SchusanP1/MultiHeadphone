@@ -199,6 +199,8 @@ namespace MultiHeadphone
         int tunnelGen;
         int tunnelRetryCount;
         volatile string safeHttpsUrl;
+        volatile bool safeHttpsReady;
+        volatile bool safeHttpsOfflineFallback;
         volatile string safeHttpsStatus = "Off";
         AudioEngine lastEngine;
         static byte[] cachedMobileHtmlBytes;
@@ -287,8 +289,20 @@ namespace MultiHeadphone
         public static bool HasTlsCertificate { get { return tlsCert != null; } }
 
         public bool IsRunning { get { return serverRunning; } }
-        public int Port { get; private set; }
+        public int Port { get { return PortBackingField; } private set { PortBackingField = value; } }
+        int PortBackingField;
         public string SafeHttpsUrl { get { return safeHttpsUrl; } }
+        public bool SafeHttpsReady { get { return safeHttpsReady; } }
+        public bool IsQrReady
+        {
+            get
+            {
+                if (!serverRunning) return false;
+                if (!SafeHttpsEnabled) return true;
+                if (safeHttpsReady && !string.IsNullOrEmpty(safeHttpsUrl)) return true;
+                return safeHttpsOfflineFallback;
+            }
+        }
         public string SafeHttpsStatus { get { return safeHttpsStatus; } }
         public int ConnectedCount
         {
@@ -442,6 +456,8 @@ namespace MultiHeadphone
             lock (tunnelLock)
             {
                 safeHttpsUrl = null;
+                safeHttpsReady = false;
+                safeHttpsOfflineFallback = false;
                 tunnelRetryCount = 0;
             }
             StartSafeHttpsTunnel();
@@ -452,11 +468,13 @@ namespace MultiHeadphone
             int gen;
             lock (tunnelLock)
             {
-                if (cloudflaredProc != null && !cloudflaredProc.HasExited && !string.IsNullOrEmpty(safeHttpsUrl))
+                if (cloudflaredProc != null && !cloudflaredProc.HasExited && safeHttpsReady && !string.IsNullOrEmpty(safeHttpsUrl))
                     return;
                 gen = ++tunnelGen;
                 KillTunnelProcessLocked();
                 safeHttpsUrl = null;
+                safeHttpsReady = false;
+                safeHttpsOfflineFallback = false;
                 safeHttpsStatus = "Starting Safe HTTPS...";
             }
             NotifySafeHttpsChanged();
@@ -474,6 +492,8 @@ namespace MultiHeadphone
                 tunnelGen++;
                 KillTunnelProcessLocked();
                 safeHttpsUrl = null;
+                safeHttpsReady = false;
+                safeHttpsOfflineFallback = false;
                 safeHttpsStatus = SafeHttpsEnabled ? "Stopped" : "Off";
             }
             KillStaleCloudflaredProcesses();
@@ -634,28 +654,44 @@ namespace MultiHeadphone
                 {
                     lock (tunnelLock)
                     {
-                        if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
-                            safeHttpsStatus = "Safe HTTPS: waiting for DNS...";
+                        if (gen == tunnelGen && !safeHttpsReady)
+                            safeHttpsStatus = "Verifying DNS & edge server...";
                     }
                     NotifySafeHttpsChanged();
 
                     Thread dnsThread = new Thread(new ThreadStart(delegate
                     {
-                        WaitForTunnelDnsReady(capturedUrl, delegate
+                        bool ok = WaitForTunnelDnsReady(capturedUrl, delegate
                         {
-                            return gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
+                            bool exited = true;
+                            try { exited = (proc == null || proc.HasExited); } catch { }
+                            return exited || gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
                         });
                         bool changed = false;
                         lock (tunnelLock)
                         {
                             bool alive = false;
                             try { alive = (proc != null && !proc.HasExited); } catch { }
-                            if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && alive && string.IsNullOrEmpty(safeHttpsUrl))
+                            if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && !safeHttpsReady)
                             {
-                                safeHttpsUrl = capturedUrl;
-                                safeHttpsStatus = "Safe HTTPS Active";
-                                tunnelRetryCount = 0;
-                                changed = true;
+                                if (ok && alive)
+                                {
+                                    safeHttpsUrl = capturedUrl;
+                                    safeHttpsReady = true;
+                                    safeHttpsOfflineFallback = false;
+                                    safeHttpsStatus = "Safe HTTPS Ready";
+                                    tunnelRetryCount = 0;
+                                    changed = true;
+                                }
+                                else if (!ok)
+                                {
+                                    safeHttpsUrl = null;
+                                    safeHttpsReady = false;
+                                    safeHttpsOfflineFallback = true;
+                                    KillTunnelProcessLocked();
+                                    safeHttpsStatus = "Local Wi-Fi Ready (Safe HTTPS timed out)";
+                                    changed = true;
+                                }
                             }
                         }
                         if (changed) NotifySafeHttpsChanged();
@@ -730,21 +766,24 @@ namespace MultiHeadphone
                     }
                     if (gen == tunnelGen)
                     {
-                        bool hadActive = !string.IsNullOrEmpty(safeHttpsUrl);
+                        bool hadActive = safeHttpsReady && !string.IsNullOrEmpty(safeHttpsUrl);
                         safeHttpsUrl = null;
+                        safeHttpsReady = false;
                         if (serverRunning && SafeHttpsEnabled)
                         {
                             if (hadActive || tunnelRetryCount < 3)
                             {
                                 if (hadActive) tunnelRetryCount = 1;
                                 else tunnelRetryCount++;
+                                safeHttpsOfflineFallback = false;
                                 safeHttpsStatus = "Reconnecting Safe HTTPS...";
                                 scheduleReconnect = true;
                                 notifyFallback = true;
                             }
                             else
                             {
-                                safeHttpsStatus = "Local Wi-Fi mode (Safe HTTPS unavailable on this network)";
+                                safeHttpsOfflineFallback = true;
+                                safeHttpsStatus = "Local Wi-Fi Ready (Safe HTTPS unavailable on this network)";
                                 notifyFallback = true;
                             }
                         }
@@ -775,7 +814,9 @@ namespace MultiHeadphone
                     if (gen == tunnelGen)
                     {
                         safeHttpsUrl = null;
-                        safeHttpsStatus = "Offline (using local Wi-Fi)";
+                        safeHttpsReady = false;
+                        safeHttpsOfflineFallback = true;
+                        safeHttpsStatus = "Offline (Local Wi-Fi Ready)";
                     }
                 }
                 NotifySafeHttpsChanged();
@@ -808,8 +849,41 @@ namespace MultiHeadphone
             return false;
         }
 
+        static bool TryResolvePublicDoH_A(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://1.1.1.1/dns-query?name=" + Uri.EscapeDataString(host) + "&type=A");
+                req.Method = "GET";
+                req.Accept = "application/dns-json";
+                req.Timeout = 1500;
+                req.ReadWriteTimeout = 1500;
+                req.KeepAlive = false;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                {
+                    string json = sr.ReadToEnd();
+                    return json.IndexOf("\"Answer\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                           json.IndexOf("\"Status\":0", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         static bool ProbeTunnelHealth(string httpsUrl)
         {
+            bool dummy;
+            return ProbeTunnelHealth(httpsUrl, out dummy);
+        }
+
+        static bool ProbeTunnelHealth(string httpsUrl, out bool trustBlocked)
+        {
+            trustBlocked = false;
             if (string.IsNullOrEmpty(httpsUrl)) return false;
             try
             {
@@ -817,15 +891,26 @@ namespace MultiHeadphone
                 string url = httpsUrl.TrimEnd('/') + "/health";
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
-                req.Timeout = 2000;
-                req.ReadWriteTimeout = 2000;
+                req.Timeout = 2500;
+                req.ReadWriteTimeout = 2500;
                 req.KeepAlive = false;
                 req.AllowAutoRedirect = false;
                 req.UserAgent = "MultiHeadphone-Health/1.4";
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    return resp.StatusCode == HttpStatusCode.OK;
+                    if (resp.StatusCode != HttpStatusCode.OK) return false;
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                    {
+                        string body = sr.ReadToEnd();
+                        return body != null && body.Trim().Equals("OK", StringComparison.Ordinal);
+                    }
                 }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Status == WebExceptionStatus.TrustFailure)
+                    trustBlocked = true;
+                return false;
             }
             catch
             {
@@ -841,26 +926,43 @@ namespace MultiHeadphone
                 string host = new Uri(httpsUrl).Host;
                 if (string.IsNullOrEmpty(host)) return false;
 
-                for (int w0 = 0; w0 < 2; w0++)
+                Thread.Sleep(350);
+                for (int attempt = 0; attempt < 90; attempt++)
                 {
                     if (isCancelled != null && isCancelled()) return false;
-                    Thread.Sleep(250);
-                }
 
-                for (int attempt = 0; attempt < 15; attempt++)
-                {
-                    if (isCancelled != null && isCancelled()) return false;
-                    if (TryResolveHostBypassCache(host))
+                    // Check router/ISP DNS A-record bypassing Windows negative cache before calling HttpWebRequest
+                    bool localDnsOk = TryResolveHostBypassCache(host);
+                    if (localDnsOk)
                     {
-                        for (int h = 0; h < 4; h++)
+                        // Also check Cloudflare 1.1.1.1 public DoH if reachable so mobile Private DNS sees it too
+                        bool dohReachable = TryResolvePublicDoH_A(host);
+                        bool trustBlocked;
+                        if (ProbeTunnelHealth(httpsUrl, out trustBlocked))
                         {
-                            if (isCancelled != null && isCancelled()) return false;
-                            if (ProbeTunnelHealth(httpsUrl)) return true;
-                            Thread.Sleep(350);
+                            for (int w = 0; w < 3; w++)
+                            {
+                                if (isCancelled != null && isCancelled()) return false;
+                                Thread.Sleep(250);
+                            }
+                            return true;
                         }
-                        return true;
+                        if (trustBlocked && dohReachable)
+                        {
+                            for (int w = 0; w < 8; w++)
+                            {
+                                if (isCancelled != null && isCancelled()) return false;
+                                Thread.Sleep(250);
+                            }
+                            return true;
+                        }
                     }
-                    Thread.Sleep(300);
+
+                    for (int s = 0; s < 2; s++)
+                    {
+                        if (isCancelled != null && isCancelled()) return false;
+                        Thread.Sleep(250);
+                    }
                 }
             }
             catch { }
