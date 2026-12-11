@@ -197,6 +197,7 @@ namespace MultiHeadphone
         Process cloudflaredProc;
         IntPtr tunnelJobHandle = IntPtr.Zero;
         int tunnelGen;
+        int tunnelRetryCount;
         volatile string safeHttpsUrl;
         volatile string safeHttpsStatus = "Off";
         AudioEngine lastEngine;
@@ -415,6 +416,17 @@ namespace MultiHeadphone
             NotifyServerStateChanged();
         }
 
+        public void RestartSafeHttpsTunnel()
+        {
+            if (!serverRunning || !SafeHttpsEnabled) return;
+            lock (tunnelLock)
+            {
+                safeHttpsUrl = null;
+                tunnelRetryCount = 0;
+            }
+            StartSafeHttpsTunnel();
+        }
+
         void StartSafeHttpsTunnel()
         {
             int gen;
@@ -596,6 +608,7 @@ namespace MultiHeadphone
                 proc.BeginOutputReadLine();
 
                 string pendingUrl = null;
+                bool verifyStarted = false;
                 while (true)
                 {
                     string line = proc.StandardError.ReadLine();
@@ -605,50 +618,62 @@ namespace MultiHeadphone
                     if (!string.IsNullOrEmpty(url))
                     {
                         pendingUrl = url;
+                        verifyStarted = false;
                         lock (tunnelLock)
                         {
                             if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
-                                safeHttpsStatus = "Registering Safe HTTPS...";
+                                safeHttpsStatus = "Safe HTTPS: connecting...";
+                        }
+                        NotifySafeHttpsChanged();
+                    }
+                    if (!string.IsNullOrEmpty(pendingUrl) && !verifyStarted &&
+                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        verifyStarted = true;
+                        string capturedUrl = pendingUrl;
+                        lock (tunnelLock)
+                        {
+                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                                safeHttpsStatus = "Safe HTTPS: verifying DNS...";
                         }
                         NotifySafeHttpsChanged();
 
-                        string capturedUrl = pendingUrl;
-                        Thread fallbackTimer = new Thread(new ThreadStart(delegate
+                        Thread dnsThread = new Thread(new ThreadStart(delegate
                         {
-                            Thread.Sleep(2200);
-                            bool promoted = false;
+                            bool ready = WaitForTunnelDnsReady(capturedUrl, delegate
+                            {
+                                return gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
+                            });
+                            bool changed = false;
                             lock (tunnelLock)
                             {
-                                if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && string.IsNullOrEmpty(safeHttpsUrl))
+                                if (gen == tunnelGen && serverRunning && SafeHttpsEnabled)
                                 {
-                                    safeHttpsUrl = capturedUrl;
-                                    safeHttpsStatus = "Safe HTTPS Active";
-                                    promoted = true;
+                                    if (ready)
+                                    {
+                                        safeHttpsUrl = capturedUrl;
+                                        safeHttpsStatus = "Safe HTTPS Active";
+                                        tunnelRetryCount = 0;
+                                        changed = true;
+                                    }
+                                    else
+                                    {
+                                        safeHttpsUrl = null;
+                                        KillTunnelProcessLocked();
+                                        safeHttpsStatus = "Local Wi-Fi mode (Cloudflare DNS unavailable)";
+                                        changed = true;
+                                    }
                                 }
                             }
-                            if (promoted) NotifySafeHttpsChanged();
+                            if (changed) NotifySafeHttpsChanged();
                         }));
-                        fallbackTimer.IsBackground = true;
-                        fallbackTimer.Start();
-                    }
-                    if (!string.IsNullOrEmpty(pendingUrl) &&
-                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        bool promotedNow = false;
-                        lock (tunnelLock)
-                        {
-                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
-                            {
-                                safeHttpsUrl = pendingUrl;
-                                safeHttpsStatus = "Safe HTTPS Active";
-                                promotedNow = true;
-                            }
-                        }
-                        if (promotedNow) NotifySafeHttpsChanged();
+                        dnsThread.IsBackground = true;
+                        dnsThread.Start();
                     }
                 }
                 try { proc.WaitForExit(1000); } catch { }
                 bool notifyFallback = false;
+                bool scheduleReconnect = false;
                 lock (tunnelLock)
                 {
                     if (cloudflaredProc == proc)
@@ -656,23 +681,93 @@ namespace MultiHeadphone
                         try { cloudflaredProc.Dispose(); } catch { }
                         cloudflaredProc = null;
                     }
-                    if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl) && serverRunning && SafeHttpsEnabled)
+                    if (gen == tunnelGen)
                     {
-                        safeHttpsStatus = "Local Wi-Fi mode (Safe HTTPS unavailable on this network)";
-                        notifyFallback = true;
+                        bool hadActive = !string.IsNullOrEmpty(safeHttpsUrl);
+                        safeHttpsUrl = null;
+                        if (serverRunning && SafeHttpsEnabled)
+                        {
+                            if (hadActive || tunnelRetryCount < 3)
+                            {
+                                if (hadActive) tunnelRetryCount = 1;
+                                else tunnelRetryCount++;
+                                safeHttpsStatus = "Reconnecting Safe HTTPS...";
+                                scheduleReconnect = true;
+                                notifyFallback = true;
+                            }
+                            else
+                            {
+                                safeHttpsStatus = "Local Wi-Fi mode (Safe HTTPS unavailable on this network)";
+                                notifyFallback = true;
+                            }
+                        }
                     }
                 }
                 if (notifyFallback) NotifySafeHttpsChanged();
+                if (scheduleReconnect)
+                {
+                    int expectedGen = gen;
+                    Thread retryThread = new Thread(new ThreadStart(delegate
+                    {
+                        for (int k = 0; k < 10; k++)
+                        {
+                            Thread.Sleep(300);
+                            if (expectedGen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                        }
+                        if (expectedGen == tunnelGen && serverRunning && SafeHttpsEnabled)
+                            StartSafeHttpsTunnel();
+                    }));
+                    retryThread.IsBackground = true;
+                    retryThread.Start();
+                }
             }
             catch
             {
                 lock (tunnelLock)
                 {
-                    if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                    if (gen == tunnelGen)
+                    {
+                        safeHttpsUrl = null;
                         safeHttpsStatus = "Offline (using local Wi-Fi)";
+                    }
                 }
                 NotifySafeHttpsChanged();
             }
+        }
+
+        static bool WaitForTunnelDnsReady(string httpsUrl, Func<bool> isCancelled)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(httpsUrl)) return false;
+                string host = new Uri(httpsUrl).Host;
+                if (string.IsNullOrEmpty(host)) return false;
+                for (int attempt = 0; attempt < 24; attempt++)
+                {
+                    if (isCancelled != null && isCancelled()) return false;
+                    try
+                    {
+                        IPAddress[] addrs = Dns.GetHostAddresses(host);
+                        if (addrs != null && addrs.Length > 0)
+                        {
+                            for (int w = 0; w < 5; w++)
+                            {
+                                if (isCancelled != null && isCancelled()) return false;
+                                Thread.Sleep(300);
+                            }
+                            return true;
+                        }
+                    }
+                    catch { }
+                    for (int s = 0; s < 2; s++)
+                    {
+                        if (isCancelled != null && isCancelled()) return false;
+                        Thread.Sleep(300);
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         static string ExtractTryCloudflareUrl(string line)

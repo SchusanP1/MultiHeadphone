@@ -693,6 +693,8 @@ namespace MultiHeadphone
             if (!string.Equals(sig, lastAdapterSig, StringComparison.Ordinal))
             {
                 PopulateAdaptersFromList(ips, sig, false);
+                if (server.IsRunning && server.SafeHttpsEnabled)
+                    server.RestartSafeHttpsTunnel();
                 noteLbl.ForeColor = Theme.Good;
                 if (!string.IsNullOrEmpty(activeIp) && activeIp.StartsWith("192.168.137.", StringComparison.Ordinal))
                     noteLbl.Text = "Laptop Hotspot active - QR updated automatically!";

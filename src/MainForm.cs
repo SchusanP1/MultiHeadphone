@@ -378,7 +378,20 @@ namespace MultiHeadphone
                         ComboBox cb = c as ComboBox;
                         if (cb != null && cb.DroppedDown) return;
                     }
-                    if (sourceCombo.DroppedDown) return;
+                    if (sourceCombo != null && sourceCombo.DroppedDown) return;
+                    if (micCombo != null && micCombo.DroppedDown) return;
+                    if (mixerCombo != null && mixerCombo.DroppedDown) return;
+                    if (cardsPanel != null)
+                    {
+                        foreach (Control card in cardsPanel.Controls)
+                        {
+                            foreach (Control cc in card.Controls)
+                            {
+                                ComboBox ccb = cc as ComboBox;
+                                if (ccb != null && ccb.DroppedDown) return;
+                            }
+                        }
+                    }
                     RefreshDeviceLists();
                 }
             }
@@ -1244,6 +1257,52 @@ namespace MultiHeadphone
             return false;
         }
 
+        void DisposeControlsDeferred(List<Control> oldControls)
+        {
+            if (oldControls == null || oldControls.Count == 0) return;
+            foreach (Control c in oldControls)
+            {
+                try { c.Visible = false; } catch { }
+            }
+            if (IsHandleCreated && !IsDisposed)
+            {
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        foreach (Control c in oldControls)
+                        {
+                            try { if (!c.IsDisposed) c.Dispose(); } catch { }
+                        }
+                    }));
+                    return;
+                }
+                catch { }
+            }
+            foreach (Control c in oldControls)
+            {
+                try { if (!c.IsDisposed) c.Dispose(); } catch { }
+            }
+        }
+
+        void RunAfterMessage(Action work)
+        {
+            if (work == null) return;
+            if (IsHandleCreated && !IsDisposed)
+            {
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!IsDisposed) work();
+                    }));
+                    return;
+                }
+                catch { }
+            }
+            work();
+        }
+
         void RebuildOutputControls()
         {
             suppressEvents = true;
@@ -1301,11 +1360,12 @@ namespace MultiHeadphone
             }
 
             dropdownsPanel.SuspendLayout();
+            List<Control> oldDropdowns = new List<Control>();
             while (dropdownsPanel.Controls.Count > 0)
             {
                 Control c = dropdownsPanel.Controls[0];
                 dropdownsPanel.Controls.RemoveAt(0);
-                c.Dispose();
+                oldDropdowns.Add(c);
             }
 
             int ddAreaW = dropdownsPanel.Width;
@@ -1341,10 +1401,13 @@ namespace MultiHeadphone
                         slot.PreferredDeviceId = chosen.Id;
                         slot.PreferredDeviceName = chosen.Name;
                         slot.IsBluetooth = chosen.IsBluetooth;
-                        RebuildOutputControls();
-                        SaveSettings();
-                        if (engine.IsSharing) RestartSharing();
-                        else if (engine.IsTesting) engine.StartSyncTest(slots);
+                        RunAfterMessage(delegate
+                        {
+                            RebuildOutputControls();
+                            SaveSettings();
+                            if (engine.IsSharing) RestartSharing();
+                            else if (engine.IsTesting) engine.StartSyncTest(slots);
+                        });
                     }
                 };
                 dropdownsPanel.Controls.Add(cb);
@@ -1360,13 +1423,19 @@ namespace MultiHeadphone
                     rm.Radius = 4;
                     rm.FontSize = 10f;
                     rm.Bounds = new Rectangle(ddAreaW - 28, dy, 28, 28);
+                    OutputSlotConfig targetSlot = slot;
                     rm.Click += delegate
                     {
-                        slots.RemoveAt(slotIndex);
-                        RebuildOutputControls();
-                        SaveSettings();
-                        if (engine.IsSharing) RestartSharing();
-                        else if (engine.IsTesting) engine.StartSyncTest(slots);
+                        RunAfterMessage(delegate
+                        {
+                            if (slots.Count > 2 && slots.Remove(targetSlot))
+                            {
+                                RebuildOutputControls();
+                                SaveSettings();
+                                if (engine.IsSharing) RestartSharing();
+                                else if (engine.IsTesting) engine.StartSyncTest(slots);
+                            }
+                        });
                     };
                     dropdownsPanel.Controls.Add(rm);
                 }
@@ -1374,6 +1443,7 @@ namespace MultiHeadphone
             }
             dropdownsPanel.Height = dy;
             dropdownsPanel.ResumeLayout();
+            DisposeControlsDeferred(oldDropdowns);
 
             LayoutWindow();
             RebuildCardsOnly();
@@ -1385,11 +1455,12 @@ namespace MultiHeadphone
         {
             if (cardsPanel == null) return;
             cardsPanel.SuspendLayout();
+            List<Control> oldCards = new List<Control>();
             while (cardsPanel.Controls.Count > 0)
             {
                 Control c = cardsPanel.Controls[0];
                 cardsPanel.Controls.RemoveAt(0);
-                c.Dispose();
+                oldCards.Add(c);
             }
 
             int needTotalH = slots.Count * 150;
@@ -1543,6 +1614,7 @@ namespace MultiHeadphone
             }
 
             cardsPanel.ResumeLayout();
+            DisposeControlsDeferred(oldCards);
         }
 
         void SyncLinkedVolumeControls(int val, Control source)
