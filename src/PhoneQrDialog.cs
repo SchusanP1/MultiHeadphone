@@ -200,7 +200,7 @@ namespace MultiHeadphone
                 if (settingsChanged != null) settingsChanged();
                 noteLbl.ForeColor = Theme.Accent;
                 noteLbl.Text = safeHttpsChk.Checked
-                    ? ("Safe HTTPS enabled (" + (server.SafeHttpsStatus ?? "Connecting...") + ")")
+                    ? ("Starting Safe HTTPS (ready in ~3s): " + (server.SafeHttpsStatus ?? "Connecting..."))
                     : "Using local Wi-Fi HTTP QR (keyword: http://" + server.RoomKeyword + ".local:" + server.Port + ")";
             };
 
@@ -849,6 +849,11 @@ namespace MultiHeadphone
             activeIp = ip;
             string url = BuildQrUrl(ip);
             urlLbl.Text = url;
+            if (safeHttpsChk != null && safeHttpsChk.Checked && string.IsNullOrEmpty(server.SafeHttpsUrl))
+            {
+                noteLbl.ForeColor = Theme.Accent;
+                noteLbl.Text = server.SafeHttpsStatus ?? "Generating Safe HTTPS link...";
+            }
             try
             {
                 Image old = qrBox.Image;

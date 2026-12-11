@@ -201,6 +201,20 @@ namespace MultiHeadphone
         volatile string safeHttpsUrl;
         volatile string safeHttpsStatus = "Off";
         AudioEngine lastEngine;
+        static byte[] cachedMobileHtmlBytes;
+        static readonly object htmlCacheLock = new object();
+
+        static byte[] GetMobileHtmlBytes()
+        {
+            byte[] cached = cachedMobileHtmlBytes;
+            if (cached != null) return cached;
+            lock (htmlCacheLock)
+            {
+                if (cachedMobileHtmlBytes == null)
+                    cachedMobileHtmlBytes = Encoding.UTF8.GetBytes(BuildMobileWebPageHtml());
+                return cachedMobileHtmlBytes;
+            }
+        }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
@@ -590,7 +604,7 @@ namespace MultiHeadphone
 
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = exePath;
-                psi.Arguments = "tunnel --no-autoupdate --url http://127.0.0.1:" + targetPort;
+                psi.Arguments = "tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:" + targetPort;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardError = true;
@@ -794,6 +808,31 @@ namespace MultiHeadphone
             return false;
         }
 
+        static bool ProbeTunnelHealth(string httpsUrl)
+        {
+            if (string.IsNullOrEmpty(httpsUrl)) return false;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                string url = httpsUrl.TrimEnd('/') + "/health";
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
+                req.KeepAlive = false;
+                req.AllowAutoRedirect = false;
+                req.UserAgent = "MultiHeadphone-Health/1.4";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return resp.StatusCode == HttpStatusCode.OK;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         static bool WaitForTunnelDnsReady(string httpsUrl, Func<bool> isCancelled)
         {
             try
@@ -802,30 +841,26 @@ namespace MultiHeadphone
                 string host = new Uri(httpsUrl).Host;
                 if (string.IsNullOrEmpty(host)) return false;
 
-                // Give Cloudflare DNS ~2.5s before first lookup so neither Windows dnscache nor router caches NXDOMAIN
-                for (int w0 = 0; w0 < 10; w0++)
+                for (int w0 = 0; w0 < 2; w0++)
                 {
                     if (isCancelled != null && isCancelled()) return false;
                     Thread.Sleep(250);
                 }
 
-                for (int attempt = 0; attempt < 12; attempt++)
+                for (int attempt = 0; attempt < 15; attempt++)
                 {
                     if (isCancelled != null && isCancelled()) return false;
                     if (TryResolveHostBypassCache(host))
                     {
-                        for (int w = 0; w < 2; w++)
+                        for (int h = 0; h < 4; h++)
                         {
                             if (isCancelled != null && isCancelled()) return false;
-                            Thread.Sleep(250);
+                            if (ProbeTunnelHealth(httpsUrl)) return true;
+                            Thread.Sleep(350);
                         }
                         return true;
                     }
-                    for (int s = 0; s < 2; s++)
-                    {
-                        if (isCancelled != null && isCancelled()) return false;
-                        Thread.Sleep(250);
-                    }
+                    Thread.Sleep(300);
                 }
             }
             catch { }
@@ -1500,109 +1535,141 @@ namespace MultiHeadphone
                     stream = ssl;
                 }
 
-                string reqText = ReadHttpHeaders(stream);
-                if (string.IsNullOrEmpty(reqText)) { tcp.Close(); return; }
-
-                string wsKey = ExtractHeader(reqText, "Sec-WebSocket-Key");
-                string upgrade = ExtractHeader(reqText, "Upgrade");
-                if (!string.IsNullOrEmpty(wsKey) &&
-                    !string.IsNullOrEmpty(upgrade) &&
-                    upgrade.IndexOf("websocket", StringComparison.OrdinalIgnoreCase) >= 0)
+                for (int reqNum = 0; reqNum < 32 && serverRunning; reqNum++)
                 {
-                    if (ConnectedCount >= MaxClients)
+                    tcp.ReceiveTimeout = 10000;
+                    string reqText = ReadHttpHeaders(stream);
+                    if (string.IsNullOrEmpty(reqText)) break;
+
+                    string wsKey = ExtractHeader(reqText, "Sec-WebSocket-Key");
+                    string upgrade = ExtractHeader(reqText, "Upgrade");
+                    if (!string.IsNullOrEmpty(wsKey) &&
+                        !string.IsNullOrEmpty(upgrade) &&
+                        upgrade.IndexOf("websocket", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        byte[] fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
-                        stream.Write(fullResp, 0, fullResp.Length);
-                        tcp.Close();
+                        if (ConnectedCount >= MaxClients)
+                        {
+                            byte[] fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+                            stream.Write(fullResp, 0, fullResp.Length);
+                            stream.Flush();
+                            break;
+                        }
+
+                        string accept;
+                        using (SHA1 sha1 = SHA1.Create())
+                        {
+                            byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(wsKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                            accept = Convert.ToBase64String(hash);
+                        }
+
+                        string handshake =
+                            "HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                        byte[] hsBytes = Encoding.ASCII.GetBytes(handshake);
+                        stream.Write(hsBytes, 0, hsBytes.Length);
+                        stream.Flush();
+
+                        tcp.ReceiveTimeout = 0; // long-lived WebSocket
+                        string ip = "Phone";
+                        string cfIp = ExtractHeader(reqText, "CF-Connecting-IP");
+                        string xff = ExtractHeader(reqText, "X-Forwarded-For");
+                        if (!string.IsNullOrEmpty(cfIp))
+                        {
+                            ip = cfIp.Trim();
+                        }
+                        else if (!string.IsNullOrEmpty(xff))
+                        {
+                            int comma = xff.IndexOf(',');
+                            ip = (comma > 0 ? xff.Substring(0, comma) : xff).Trim();
+                        }
+                        else
+                        {
+                            try
+                            {
+                                IPEndPoint ep = tcp.Client.RemoteEndPoint as IPEndPoint;
+                                if (ep != null) ip = ep.Address.ToString();
+                            }
+                            catch { }
+                        }
+
+                        int num = Interlocked.Increment(ref nextClientId);
+                        string uaName = ParseUserAgentDeviceName(ExtractHeader(reqText, "User-Agent"));
+                        int slotNum;
+                        lock (clientsLock)
+                        {
+                            slotNum = AllocateSlotNumberLocked();
+                            registered = new PhoneClient("P" + num, slotNum, uaName, ip, tcp, stream);
+                            registered.MicAllowed = AllowPhoneMics;
+                            clients.Add(registered);
+                        }
+                        string welcome = BuildClientControlJson(registered, "welcome");
+                        registered.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(welcome)));
+                        NotifyClientsChanged();
+                        BroadcastConfigUpdate();
+
+                        Thread writerThread = new Thread(new ParameterizedThreadStart(ClientWriterLoop));
+                        writerThread.IsBackground = true;
+                        writerThread.Start(registered);
+
+                        PhoneClient wsClient = registered;
+                        registered = null;
+                        Thread readerThread = new Thread(new ParameterizedThreadStart(RunWebSocketClientLoop));
+                        readerThread.IsBackground = true;
+                        readerThread.Start(wsClient);
                         return;
                     }
 
-                    string accept;
-                    using (SHA1 sha1 = SHA1.Create())
-                    {
-                        byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(wsKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
-                        accept = Convert.ToBase64String(hash);
-                    }
+                    int lineEnd = reqText.IndexOf("\r\n", StringComparison.Ordinal);
+                    string reqLine = lineEnd > 0 ? reqText.Substring(0, lineEnd) : reqText;
+                    bool isHead = reqLine.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+                    string connHdr = ExtractHeader(reqText, "Connection");
+                    bool wantClose = !string.IsNullOrEmpty(connHdr) &&
+                                     connHdr.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string connResp = wantClose ? "close" : "keep-alive";
 
-                    string handshake =
-                        "HTTP/1.1 101 Switching Protocols\r\n" +
-                        "Upgrade: websocket\r\n" +
-                        "Connection: Upgrade\r\n" +
-                        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
-                    byte[] hsBytes = Encoding.ASCII.GetBytes(handshake);
-                    stream.Write(hsBytes, 0, hsBytes.Length);
-                    stream.Flush();
-
-                    tcp.ReceiveTimeout = 0; // long-lived WebSocket
-                    string ip = "Phone";
-                    string cfIp = ExtractHeader(reqText, "CF-Connecting-IP");
-                    string xff = ExtractHeader(reqText, "X-Forwarded-For");
-                    if (!string.IsNullOrEmpty(cfIp))
+                    if (reqLine.IndexOf(" /health", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        ip = cfIp.Trim();
+                        byte[] okBody = Encoding.ASCII.GetBytes("OK");
+                        string headers =
+                            "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/plain\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Content-Length: " + okBody.Length + "\r\n" +
+                            "Connection: " + connResp + "\r\n\r\n";
+                        byte[] hdrBytes = Encoding.ASCII.GetBytes(headers);
+                        stream.Write(hdrBytes, 0, hdrBytes.Length);
+                        if (!isHead) stream.Write(okBody, 0, okBody.Length);
+                        stream.Flush();
                     }
-                    else if (!string.IsNullOrEmpty(xff))
+                    else if (reqLine.IndexOf(" /favicon.ico", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        int comma = xff.IndexOf(',');
-                        ip = (comma > 0 ? xff.Substring(0, comma) : xff).Trim();
+                        byte[] noContent = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 204 No Content\r\nConnection: " + connResp + "\r\n\r\n");
+                        stream.Write(noContent, 0, noContent.Length);
+                        stream.Flush();
                     }
                     else
                     {
-                        try
-                        {
-                            IPEndPoint ep = tcp.Client.RemoteEndPoint as IPEndPoint;
-                            if (ep != null) ip = ep.Address.ToString();
-                        }
-                        catch { }
+                        byte[] htmlBytes = GetMobileHtmlBytes();
+                        string headers =
+                            "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/html; charset=utf-8\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Content-Length: " + htmlBytes.Length + "\r\n" +
+                            "Connection: " + connResp + "\r\n\r\n";
+                        byte[] hdrBytes = Encoding.ASCII.GetBytes(headers);
+                        stream.Write(hdrBytes, 0, hdrBytes.Length);
+                        if (!isHead) stream.Write(htmlBytes, 0, htmlBytes.Length);
+                        stream.Flush();
                     }
 
-                    int num = Interlocked.Increment(ref nextClientId);
-                    string uaName = ParseUserAgentDeviceName(ExtractHeader(reqText, "User-Agent"));
-                    int slotNum;
-                    lock (clientsLock)
-                    {
-                        slotNum = AllocateSlotNumberLocked();
-                        registered = new PhoneClient("P" + num, slotNum, uaName, ip, tcp, stream);
-                        registered.MicAllowed = AllowPhoneMics;
-                        clients.Add(registered);
-                    }
-                    string welcome = BuildClientControlJson(registered, "welcome");
-                    registered.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(welcome)));
-                    NotifyClientsChanged();
-                    BroadcastConfigUpdate();
+                    if (wantClose) break;
+                }
 
-                    Thread writerThread = new Thread(new ParameterizedThreadStart(ClientWriterLoop));
-                    writerThread.IsBackground = true;
-                    writerThread.Start(registered);
-
-                    PhoneClient wsClient = registered;
-                    registered = null;
-                    Thread readerThread = new Thread(new ParameterizedThreadStart(RunWebSocketClientLoop));
-                    readerThread.IsBackground = true;
-                    readerThread.Start(wsClient);
-                }
-                else if (reqText.StartsWith("GET /favicon.ico", StringComparison.OrdinalIgnoreCase))
-                {
-                    byte[] noContent = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-                    stream.Write(noContent, 0, noContent.Length);
-                    stream.Flush();
-                    tcp.Close();
-                }
-                else
-                {
-                    byte[] htmlBytes = Encoding.UTF8.GetBytes(BuildMobileWebPageHtml());
-                    string headers =
-                        "HTTP/1.1 200 OK\r\n" +
-                        "Content-Type: text/html; charset=utf-8\r\n" +
-                        "Cache-Control: no-store\r\n" +
-                        "Content-Length: " + htmlBytes.Length + "\r\n" +
-                        "Connection: close\r\n\r\n";
-                    byte[] hdrBytes = Encoding.ASCII.GetBytes(headers);
-                    stream.Write(hdrBytes, 0, hdrBytes.Length);
-                    stream.Write(htmlBytes, 0, htmlBytes.Length);
-                    stream.Flush();
-                    tcp.Close();
-                }
+                try { tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                try { tcp.Close(); } catch { }
             }
             catch
             {
@@ -2273,11 +2340,17 @@ namespace MultiHeadphone
             int total = 0;
             while (total < buf.Length)
             {
-                int r = s.Read(buf, total, buf.Length - total);
-                if (r <= 0) break;
-                total += r;
-                string txt = Encoding.ASCII.GetString(buf, 0, total);
-                if (txt.IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) return txt;
+                int b = s.ReadByte();
+                if (b < 0) break;
+                buf[total++] = (byte)b;
+                if (total >= 4 &&
+                    buf[total - 4] == (byte)'\r' &&
+                    buf[total - 3] == (byte)'\n' &&
+                    buf[total - 2] == (byte)'\r' &&
+                    buf[total - 1] == (byte)'\n')
+                {
+                    return Encoding.ASCII.GetString(buf, 0, total);
+                }
             }
             return null;
         }
