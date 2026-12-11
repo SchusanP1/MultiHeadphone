@@ -5,8 +5,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 
@@ -15,9 +18,12 @@ namespace MultiHeadphone
     internal sealed class PhoneClientInfo
     {
         public string Id;
+        public int SlotNumber;
         public string DeviceName;
         public string RemoteIp;
         public double RttMs;
+        public bool MicEnabled;
+        public bool IsSpeaking;
         public DateTime ConnectedAt;
     }
 
@@ -47,24 +53,92 @@ namespace MultiHeadphone
             15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
         };
 
+        sealed class PeekStream : Stream
+        {
+            readonly Stream inner;
+            int peekByte;
+
+            public PeekStream(Stream innerStream, int firstByte)
+            {
+                inner = innerStream;
+                peekByte = firstByte;
+            }
+
+            public override bool CanRead { get { return inner.CanRead; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return inner.CanWrite; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { inner.Flush(); }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (count <= 0) return 0;
+                if (peekByte >= 0)
+                {
+                    buffer[offset] = (byte)peekByte;
+                    peekByte = -1;
+                    return 1;
+                }
+                return inner.Read(buffer, offset, count);
+            }
+
+            public override int ReadByte()
+            {
+                if (peekByte >= 0)
+                {
+                    int b = peekByte;
+                    peekByte = -1;
+                    return b;
+                }
+                return inner.ReadByte();
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                inner.Write(buffer, offset, count);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { inner.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+        }
+
         sealed class PhoneClient
         {
             public readonly string Id;
+            public readonly int SlotNumber;
             public readonly string RemoteIp;
             public readonly DateTime ConnectedAt;
             public readonly TcpClient Tcp;
-            public readonly NetworkStream Stream;
+            public readonly Stream Stream;
             public readonly object QueueLock = new object();
             public readonly Queue<byte[]> AudioQueue = new Queue<byte[]>(8);
             public readonly Queue<byte[]> ControlQueue = new Queue<byte[]>(8);
             public readonly AutoResetEvent Wake = new AutoResetEvent(false);
+            public readonly StereoRingBuffer MicRing = new StereoRingBuffer(48000);
             public volatile bool Alive = true;
             public volatile string DeviceName;
+            public volatile bool MicEnabled;
+            public volatile bool IsSpeaking;
+            public long LastSpeakingTick;
             public double LastRttMs = 0;
+            public bool MicReadLocked;
+            public double MicReadPos;
+            public int ImaStepL;
+            public int ImaStepR;
 
-            public PhoneClient(string id, string deviceName, string ip, TcpClient tcp, NetworkStream stream)
+            public PhoneClient(string id, int slotNumber, string deviceName, string ip, TcpClient tcp, Stream stream)
             {
                 Id = id;
+                SlotNumber = slotNumber;
                 DeviceName = string.IsNullOrEmpty(deviceName) ? "Phone" : deviceName;
                 RemoteIp = ip;
                 ConnectedAt = DateTime.Now;
@@ -108,6 +182,12 @@ namespace MultiHeadphone
         public volatile int TargetBufferMs = 200;
         public volatile int SyncOffsetMs = 0;
         public volatile int DefaultToneMode = (int)SlotToneMode.Normal;
+        public volatile bool AllowPhoneMics = false;
+
+        static X509Certificate2 tlsCert;
+        static readonly object tlsCertLock = new object();
+        static volatile bool tlsCertInitStarted;
+        public static bool HasTlsCertificate { get { return tlsCert != null; } }
 
         public bool IsRunning { get { return serverRunning; } }
         public int Port { get; private set; }
@@ -154,6 +234,116 @@ namespace MultiHeadphone
             broadcastThread.IsBackground = true;
             broadcastThread.Priority = ThreadPriority.AboveNormal;
             broadcastThread.Start();
+
+            EnsureTlsCertificateAsync();
+        }
+
+        public static void EnsureTlsCertificateAsync()
+        {
+            if (tlsCert != null || tlsCertInitStarted) return;
+            tlsCertInitStarted = true;
+            ThreadPool.QueueUserWorkItem(new WaitCallback(delegate
+            {
+                try { GetOrCreateTlsCertificate(); } catch { }
+            }));
+        }
+
+        static X509Certificate2 GetOrCreateTlsCertificate()
+        {
+            if (tlsCert != null) return tlsCert;
+            lock (tlsCertLock)
+            {
+                if (tlsCert != null) return tlsCert;
+                try
+                {
+                    string dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        "MultiHeadphone");
+                    Directory.CreateDirectory(dir);
+                    string pfxPath = Path.Combine(dir, "phone_cert.pfx");
+                    const string pfxPass = "mh_local_tls";
+
+                    if (File.Exists(pfxPath))
+                    {
+                        try
+                        {
+                            X509Certificate2 existing = new X509Certificate2(pfxPath, pfxPass, X509KeyStorageFlags.Exportable);
+                            if (existing.NotAfter > DateTime.Now.AddDays(30))
+                            {
+                                tlsCert = existing;
+                                return tlsCert;
+                            }
+                            existing.Dispose();
+                        }
+                        catch { }
+                    }
+
+                    string escPath = pfxPath.Replace("'", "''");
+                    string psScript =
+                        "$ErrorActionPreference='Stop';" +
+                        "$c=New-SelfSignedCertificate -Subject 'CN=MultiHeadphone' -DnsName 'multiheadphone.local','localhost' " +
+                        "-CertStoreLocation 'Cert:\\CurrentUser\\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 " +
+                        "-NotAfter (Get-Date).AddYears(5) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1');" +
+                        "$pw=ConvertTo-SecureString '" + pfxPass + "' -AsPlainText -Force;" +
+                        "Export-PfxCertificate -Cert $c -FilePath '" + escPath + "' -Password $pw | Out-Null;" +
+                        "Remove-Item -Path ('Cert:\\CurrentUser\\My\\' + $c.Thumbprint) -Force -ErrorAction SilentlyContinue;";
+
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = "powershell.exe";
+                    psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"" + psScript + "\"";
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    using (Process p = Process.Start(psi))
+                    {
+                        if (p != null) p.WaitForExit(15000);
+                    }
+
+                    if (File.Exists(pfxPath))
+                    {
+                        tlsCert = new X509Certificate2(pfxPath, pfxPass, X509KeyStorageFlags.Exportable);
+                        return tlsCert;
+                    }
+                }
+                catch { }
+                return null;
+            }
+        }
+
+        public void SetAllowPhoneMics(bool allow)
+        {
+            AllowPhoneMics = allow;
+            if (allow)
+            {
+                EnsureTlsCertificateAsync();
+            }
+            else
+            {
+                bool changed = false;
+                lock (clientsLock)
+                {
+                    foreach (PhoneClient c in clients)
+                    {
+                        if (c.MicEnabled || c.IsSpeaking)
+                        {
+                            c.MicEnabled = false;
+                            c.IsSpeaking = false;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) NotifyClientsChanged();
+            }
+            BroadcastConfigUpdate();
+        }
+
+        int AllocateSlotNumberLocked()
+        {
+            HashSet<int> used = new HashSet<int>();
+            foreach (PhoneClient c in clients)
+                used.Add(c.SlotNumber);
+            int n = 1;
+            while (used.Contains(n)) n++;
+            return n;
         }
 
         public void Stop()
@@ -194,13 +384,17 @@ namespace MultiHeadphone
                 {
                     PhoneClientInfo info = new PhoneClientInfo();
                     info.Id = c.Id;
+                    info.SlotNumber = c.SlotNumber;
                     info.DeviceName = c.DeviceName;
                     info.RemoteIp = c.RemoteIp;
                     info.RttMs = c.LastRttMs;
+                    info.MicEnabled = c.MicEnabled;
+                    info.IsSpeaking = c.IsSpeaking;
                     info.ConnectedAt = c.ConnectedAt;
                     list.Add(info);
                 }
             }
+            list.Sort(delegate(PhoneClientInfo a, PhoneClientInfo b) { return a.SlotNumber.CompareTo(b.SlotNumber); });
             return list;
         }
 
@@ -219,7 +413,12 @@ namespace MultiHeadphone
 
         public void BroadcastConfigUpdate()
         {
-            string json = "{\"t\":\"cfg\",\"buf\":" + TargetBufferMs + ",\"off\":" + SyncOffsetMs + ",\"eq\":" + DefaultToneMode + ",\"cnt\":" + ConnectedCount + "}";
+            string json = "{\"t\":\"cfg\",\"buf\":" + TargetBufferMs +
+                ",\"off\":" + SyncOffsetMs +
+                ",\"eq\":" + DefaultToneMode +
+                ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
+                ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
+                ",\"cnt\":" + ConnectedCount + "}";
             byte[] frame = WrapWsFrame(0x1, Encoding.UTF8.GetBytes(json));
             lock (clientsLock)
             {
@@ -410,7 +609,19 @@ namespace MultiHeadphone
                 tcp.NoDelay = true;
                 tcp.ReceiveTimeout = 10000;
                 tcp.SendTimeout = 5000;
-                NetworkStream stream = tcp.GetStream();
+                NetworkStream rawStream = tcp.GetStream();
+                int b0 = rawStream.ReadByte();
+                if (b0 < 0) { tcp.Close(); return; }
+
+                Stream stream = new PeekStream(rawStream, b0);
+                if (b0 == 0x16)
+                {
+                    X509Certificate2 cert = GetOrCreateTlsCertificate();
+                    if (cert == null) { tcp.Close(); return; }
+                    SslStream ssl = new SslStream(stream, false);
+                    ssl.AuthenticateAsServer(cert, false, SslProtocols.Tls | (SslProtocols)768 | (SslProtocols)3072, false);
+                    stream = ssl;
+                }
 
                 string reqText = ReadHttpHeaders(stream);
                 if (string.IsNullOrEmpty(reqText)) { tcp.Close(); return; }
@@ -456,8 +667,22 @@ namespace MultiHeadphone
 
                     int num = Interlocked.Increment(ref nextClientId);
                     string uaName = ParseUserAgentDeviceName(ExtractHeader(reqText, "User-Agent"));
-                    registered = new PhoneClient("P" + num, uaName, ip, tcp, stream);
-                    lock (clientsLock) clients.Add(registered);
+                    int slotNum;
+                    lock (clientsLock)
+                    {
+                        slotNum = AllocateSlotNumberLocked();
+                        registered = new PhoneClient("P" + num, slotNum, uaName, ip, tcp, stream);
+                        clients.Add(registered);
+                    }
+                    string welcome = "{\"t\":\"welcome\",\"id\":\"" + registered.Id +
+                        "\",\"num\":" + registered.SlotNumber +
+                        ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
+                        ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
+                        ",\"buf\":" + TargetBufferMs +
+                        ",\"off\":" + SyncOffsetMs +
+                        ",\"eq\":" + DefaultToneMode +
+                        ",\"cnt\":" + ConnectedCount + "}";
+                    registered.EnqueueControl(WrapWsFrame(0x1, Encoding.UTF8.GetBytes(welcome)));
                     NotifyClientsChanged();
                     BroadcastConfigUpdate();
 
@@ -577,6 +802,56 @@ namespace MultiHeadphone
                     c.EnqueueControl(WrapWsFrame(0xA, payload));
                     continue;
                 }
+                if (opcode == 0x2 && len >= 4 && payload[0] == 0x02)
+                {
+                    if (!AllowPhoneMics)
+                    {
+                        if (c.MicEnabled || c.IsSpeaking)
+                        {
+                            c.MicEnabled = false;
+                            c.IsSpeaking = false;
+                            NotifyClientsChanged();
+                            BroadcastConfigUpdate();
+                        }
+                        continue;
+                    }
+                    int flags = payload[1];
+                    int count = payload[2] | (payload[3] << 8);
+                    int maxSamples = (len - 4) / 2;
+                    if (count > maxSamples) count = maxSamples;
+                    if (count > 0)
+                    {
+                        int upCount = count * 3;
+                        float[] upL = new float[upCount];
+                        float[] upR = new float[upCount];
+                        float prev = 0f;
+                        for (int i = 0; i < count; i++)
+                        {
+                            int off = 4 + i * 2;
+                            short s = (short)(payload[off] | (payload[off + 1] << 8));
+                            float cur = s / 32768f;
+                            if (i == 0) prev = cur;
+                            float a = prev + (cur - prev) * (1.0f / 3.0f);
+                            float b = prev + (cur - prev) * (2.0f / 3.0f);
+                            int baseIdx = i * 3;
+                            upL[baseIdx] = a; upR[baseIdx] = a;
+                            upL[baseIdx + 1] = b; upR[baseIdx + 1] = b;
+                            upL[baseIdx + 2] = cur; upR[baseIdx + 2] = cur;
+                            prev = cur;
+                        }
+                        c.MicRing.WriteFrames(upL, upR, upCount);
+                    }
+                    bool spkNow = (flags & 1) != 0;
+                    long nowTick = Stopwatch.GetTimestamp();
+                    if (spkNow) c.LastSpeakingTick = nowTick;
+                    bool newSpeaking = spkNow || ((nowTick - c.LastSpeakingTick) < (Stopwatch.Frequency * 35 / 100));
+                    bool prevEn = c.MicEnabled;
+                    bool prevSpk = c.IsSpeaking;
+                    c.MicEnabled = true;
+                    c.IsSpeaking = newSpeaking;
+                    if (!prevEn || prevSpk != newSpeaking) NotifyClientsChanged();
+                    continue;
+                }
                 if (opcode == 0x1 && len > 0)
                 {
                     string msg = Encoding.UTF8.GetString(payload);
@@ -586,6 +861,22 @@ namespace MultiHeadphone
                         if (!string.IsNullOrEmpty(customName))
                         {
                             c.DeviceName = customName;
+                            NotifyClientsChanged();
+                        }
+                    }
+                    else if (msg.IndexOf("\"mic\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        bool on = msg.IndexOf("\"on\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (on && !AllowPhoneMics)
+                        {
+                            c.MicEnabled = false;
+                            c.IsSpeaking = false;
+                            BroadcastConfigUpdate();
+                        }
+                        else
+                        {
+                            c.MicEnabled = on;
+                            if (!on) c.IsSpeaking = false;
                             NotifyClientsChanged();
                         }
                     }
@@ -604,6 +895,9 @@ namespace MultiHeadphone
                         double nowMs = GetServerTimeMs();
                         string pong = "{\"t\":\"pong\",\"c\":" + cid +
                             ",\"s\":" + nowMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) +
+                            ",\"num\":" + c.SlotNumber +
+                            ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
+                            ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
                             ",\"buf\":" + TargetBufferMs +
                             ",\"off\":" + SyncOffsetMs +
                             ",\"eq\":" + DefaultToneMode +
@@ -618,6 +912,11 @@ namespace MultiHeadphone
         {
             float[] left = new float[PacketFrames];
             float[] right = new float[PacketFrames];
+            float[] phoneMix = new float[PacketFrames];
+            float[] allLeft = new float[PacketFrames];
+            float[] allRight = new float[PacketFrames];
+            float[] selfLeft = new float[PacketFrames];
+            float[] selfRight = new float[PacketFrames];
             bool locked = false;
             double readPos = 0.0;
             double avgDrift = 0.0;
@@ -636,9 +935,31 @@ namespace MultiHeadphone
                 StereoRingBuffer micRb = eng != null ? eng.ActiveMicRing : null;
                 bool sharing = eng != null && eng.IsSharing && rb != null;
                 bool micActive = eng != null && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
-                int cnt = ConnectedCount;
 
-                if ((!sharing && !micActive) || cnt == 0)
+                List<PhoneClient> snapshot;
+                lock (clientsLock) snapshot = new List<PhoneClient>(clients);
+                int cnt = snapshot.Count;
+
+                long nowTick = Stopwatch.GetTimestamp();
+                long spkTimeout = Stopwatch.Frequency * 40 / 100;
+                bool anySpeakingChanged = false;
+                bool anyPhoneMicActive = false;
+                for (int i = 0; i < cnt; i++)
+                {
+                    PhoneClient c = snapshot[i];
+                    if (c.IsSpeaking && (!AllowPhoneMics || !c.MicEnabled || (nowTick - c.LastSpeakingTick) > spkTimeout))
+                    {
+                        c.IsSpeaking = false;
+                        anySpeakingChanged = true;
+                    }
+                    if (AllowPhoneMics && c.MicEnabled && c.MicRing.SecondsSinceLastWrite < 0.14 && c.MicRing.WritePosition >= 1600)
+                        anyPhoneMicActive = true;
+                    else
+                        c.MicReadLocked = false;
+                }
+                if (anySpeakingChanged) NotifyClientsChanged();
+
+                if ((!sharing && !micActive && !anyPhoneMicActive) || cnt == 0)
                 {
                     locked = false;
                     avgDrift = 0.0;
@@ -650,7 +971,7 @@ namespace MultiHeadphone
                 }
 
                 bool musicActive = sharing && rb.SecondsSinceLastWrite <= 0.10 && rb.WritePosition >= (rb.SampleRate * 0.065 + PacketFrames);
-                if (!musicActive && !micActive)
+                if (!musicActive && !micActive && !anyPhoneMicActive)
                 {
                     locked = false;
                     avgDrift = 0.0;
@@ -698,7 +1019,7 @@ namespace MultiHeadphone
                         step = rateRatio * (1.0 + adj);
                     }
 
-                    float duck = eng.MicDuckFactor;
+                    float duck = Math.Min(eng.MicDuckFactor, anyPhoneMicActive ? 0.65f : 1.0f);
                     for (int i = 0; i < PacketFrames; i++)
                     {
                         rb.SampleInterpolated(readPos, out left[i], out right[i]);
@@ -746,14 +1067,89 @@ namespace MultiHeadphone
                     micLocked = false;
                 }
 
-                double playAtMs = GetServerTimeMs() + TargetBufferMs + SyncOffsetMs;
-                byte[] payload = EncodeImaAdpcmPacket(left, right, PacketFrames, playAtMs, ref stepL, ref stepR);
-                byte[] wsFrame = WrapWsFrame(0x2, payload);
-
-                lock (clientsLock)
+                Dictionary<PhoneClient, float[]> perPhoneAudio = null;
+                if (anyPhoneMicActive)
                 {
-                    for (int i = 0; i < clients.Count; i++)
-                        clients[i].EnqueueAudio(wsFrame);
+                    Array.Clear(phoneMix, 0, PacketFrames);
+                    perPhoneAudio = new Dictionary<PhoneClient, float[]>();
+                    for (int ci = 0; ci < cnt; ci++)
+                    {
+                        PhoneClient c = snapshot[ci];
+                        if (!AllowPhoneMics || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.14 || c.MicRing.WritePosition < 1600)
+                            continue;
+
+                        double prTarget = c.MicRing.EstimatedWritePositionNow - c.MicRing.SampleRate * 0.030 - PacketFrames;
+                        double prMax = c.MicRing.WritePosition - PacketFrames - 16.0;
+                        if (prTarget > prMax) prTarget = prMax;
+                        if (!c.MicReadLocked || Math.Abs(prTarget - c.MicReadPos) > c.MicRing.SampleRate * 0.080)
+                        {
+                            c.MicReadPos = prTarget;
+                            c.MicReadLocked = true;
+                        }
+                        double prStep = 1.0 + Math.Max(-0.004, Math.Min(0.004, (prTarget - c.MicReadPos) / (c.MicRing.SampleRate * 0.5)));
+                        float[] own = new float[PacketFrames];
+                        for (int i = 0; i < PacketFrames; i++)
+                        {
+                            float pl, pr;
+                            c.MicRing.SampleInterpolated(c.MicReadPos, out pl, out pr);
+                            c.MicReadPos += prStep;
+                            own[i] = pl;
+                            phoneMix[i] += pl;
+                        }
+                        perPhoneAudio[c] = own;
+                    }
+                    for (int i = 0; i < PacketFrames; i++)
+                    {
+                        float pv = phoneMix[i];
+                        if (pv > 1f) phoneMix[i] = 1f; else if (pv < -1f) phoneMix[i] = -1f;
+                    }
+                    if (eng != null) eng.PhoneMicRing.WriteFrames(phoneMix, phoneMix, PacketFrames);
+                }
+
+                double playAtMs = GetServerTimeMs() + TargetBufferMs + SyncOffsetMs;
+                if (perPhoneAudio == null || perPhoneAudio.Count == 0)
+                {
+                    byte[] payload = EncodeImaAdpcmPacket(left, right, PacketFrames, playAtMs, ref stepL, ref stepR);
+                    byte[] wsFrame = WrapWsFrame(0x2, payload);
+                    for (int i = 0; i < cnt; i++)
+                        snapshot[i].EnqueueAudio(wsFrame);
+                }
+                else
+                {
+                    for (int i = 0; i < PacketFrames; i++)
+                    {
+                        float al = left[i] + phoneMix[i];
+                        float ar = right[i] + phoneMix[i];
+                        if (al > 1f) al = 1f; else if (al < -1f) al = -1f;
+                        if (ar > 1f) ar = 1f; else if (ar < -1f) ar = -1f;
+                        allLeft[i] = al;
+                        allRight[i] = ar;
+                    }
+                    byte[] sharedFrame = WrapWsFrame(0x2, EncodeImaAdpcmPacket(allLeft, allRight, PacketFrames, playAtMs, ref stepL, ref stepR));
+                    for (int ci = 0; ci < cnt; ci++)
+                    {
+                        PhoneClient c = snapshot[ci];
+                        float[] own;
+                        if (!perPhoneAudio.TryGetValue(c, out own))
+                        {
+                            c.EnqueueAudio(sharedFrame);
+                        }
+                        else
+                        {
+                            for (int i = 0; i < PacketFrames; i++)
+                            {
+                                float other = phoneMix[i] - own[i];
+                                float sl = left[i] + other;
+                                float sr = right[i] + other;
+                                if (sl > 1f) sl = 1f; else if (sl < -1f) sl = -1f;
+                                if (sr > 1f) sr = 1f; else if (sr < -1f) sr = -1f;
+                                selfLeft[i] = sl;
+                                selfRight[i] = sr;
+                            }
+                            byte[] selfFrame = WrapWsFrame(0x2, EncodeImaAdpcmPacket(selfLeft, selfRight, PacketFrames, playAtMs, ref c.ImaStepL, ref c.ImaStepR));
+                            c.EnqueueAudio(selfFrame);
+                        }
+                    }
                 }
                 packetCount++;
             }
@@ -1008,14 +1404,21 @@ namespace MultiHeadphone
 *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
 body{margin:0;background:#101726;color:#ecf2ff;display:flex;justify-content:center;padding:18px}
 .card{width:100%;max-width:420px;background:#192338;border:1px solid #2b3a59;border-radius:14px;padding:20px;box-shadow:0 12px 30px rgba(0,0,0,.4)}
-h1{margin:0 0 6px;font-size:21px}
-.sub{color:#94a3b8;font-size:13px;margin:0 0 14px}
+.hero{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+.numBadge{min-width:62px;height:62px;padding:0 10px;border-radius:14px;background:linear-gradient(135deg,#0078d4,#0ea5e9);color:#fff;font-size:32px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 16px rgba(14,165,233,.35)}
+.numBadge.ok{background:linear-gradient(135deg,#16a34a,#22c55e);box-shadow:0 6px 16px rgba(34,197,94,.35)}
+.heroTxt{flex:1;min-width:0}
+h1{margin:0 0 3px;font-size:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sub{color:#94a3b8;font-size:12px;margin:0}
 .pill{display:inline-block;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;background:#22304c;color:#93c5fd;margin-bottom:12px}
 .pill.ok{background:#123828;color:#4ade80}
 .btn{width:100%;padding:14px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;background:#0078d4;color:#fff;margin-bottom:10px;-webkit-tap-highlight-color:transparent}
 .btn.stop{background:#b83030}
-.btn.sec{background:#22304c;color:#93c5fd;border:1px solid #354b75;padding:11px;font-size:14px;margin-bottom:14px}
-.btn:disabled{opacity:.45}
+.btn.sec{background:#22304c;color:#93c5fd;border:1px solid #354b75;padding:11px;font-size:14px;margin-bottom:10px}
+.btn.mic{background:#1e293b;color:#cbd5e1;border:1px solid #354b75;padding:12px;font-size:15px;margin-bottom:14px}
+.btn.micLive{background:#15803d;color:#fff;border-color:#22c55e}
+.btn.micSpeak{background:#16a34a;color:#fff;border-color:#4ade80;box-shadow:0 0 14px rgba(74,222,128,.5)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 .row{margin-bottom:14px}
 label{display:flex;justify-content:space-between;font-size:13px;color:#cbd5e1;margin-bottom:6px}
 input[type=range],select,input[type=text]{width:100%;accent-color:#38bdf8}
@@ -1028,17 +1431,23 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
 </head>
 <body>
 <div class='card'>
-  <h1>MultiHeadphone</h1>
-  <p class='sub'>Live Wi-Fi Speaker &bull; iPhone &amp; Android Ready</p>
-  <div id='badge' class='pill'>Ready to connect</div>
+  <div class='hero'>
+    <div id='devNum' class='numBadge'>&mdash;</div>
+    <div class='heroTxt'>
+      <h1 id='devTitle'>MultiHeadphone</h1>
+      <p class='sub'>Live Wi-Fi Speaker &bull; iPhone &amp; Android</p>
+    </div>
+  </div>
+  <div id='badge' class='pill'>Auto-connecting...</div>
 
   <div class='row'>
     <label><span>Device Name</span></label>
     <input id='devName' type='text' maxlength='28' placeholder='e.g. Sujan iPhone'>
   </div>
 
-  <button id='go' class='btn'>Tap to Listen &amp; Auto-Sync</button>
+  <button id='go' class='btn'>Tap to Enable Sound</button>
   <button id='syncBtn' class='btn sec' disabled>Sync Device</button>
+  <button id='micBtn' class='btn mic' disabled>Phone Mic (Disabled by Host)</button>
 
   <div class='row'>
     <label><span>Volume</span><span id='volV'>100%</span></label>
@@ -1073,7 +1482,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     <input id='off' type='range' min='-120' max='120' value='0'>
   </div>
 
-  <div id='stats' class='foot'>Waiting to start...</div>
+  <div id='stats' class='foot'>Connecting to MultiHeadphone PC...</div>
 </div>
 <script>
 (function(){
@@ -1085,11 +1494,14 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   var lastPktEndWPos=0, lastPktEndServerMs=0, targetBufMs=200;
 
   var ws=null, ctx=null, procNode=null, gainNode=null, b1=null, b2=null, b3=null, b4=null, eqPre=null, iosKeepAlive=null;
-  var running=false, clockOff=0, synced=false, bestRtt=9999;
+  var running=false, manualStop=false, clockOff=0, synced=false, bestRtt=9999;
   var chMode=0, eqCustom=false, localOff=0, lastRtt=0, pingId=1, pings={}, pingSamples=[];
-  var pingTimer=null, wakeLock=null;
+  var pingTimer=null, reconnTimer=null, wakeLock=null;
+  var slotNum=0, allowMic=false, hasHttps=false;
+  var micOn=false, micStream=null, micSrc=null, micProc=null, micMute=null;
 
-  var badge=document.getElementById('badge'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), stats=document.getElementById('stats');
+  var devNumEl=document.getElementById('devNum'), devTitleEl=document.getElementById('devTitle');
+  var badge=document.getElementById('badge'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), micBtn=document.getElementById('micBtn'), stats=document.getElementById('stats');
   var devName=document.getElementById('devName');
   var vol=document.getElementById('vol'), volV=document.getElementById('volV');
   var eq=document.getElementById('eq'), off=document.getElementById('off'), offV=document.getElementById('offV');
@@ -1115,6 +1527,54 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     ws.send(JSON.stringify({t:'hello', name:nm}));
   }
   devName.onchange=sendHello;
+
+  function setSlotDisplay(num){
+    if(typeof num==='number' && num>0){
+      slotNum=num;
+      devNumEl.textContent=String(num);
+      devNumEl.classList.add('ok');
+      devTitleEl.textContent='Phone #' + num;
+    }
+  }
+
+  function refreshMainButton(){
+    if(!running){
+      go.textContent='Tap to Listen & Auto-Sync';
+      go.classList.remove('stop');
+      return;
+    }
+    if(ctx && ctx.state==='running'){
+      go.textContent='Listening \u2022 Disconnect';
+      go.classList.add('stop');
+    }else{
+      go.textContent='Tap to Enable Sound';
+      go.classList.remove('stop');
+    }
+  }
+
+  function updateMicUi(speakingNow){
+    if(!running || !ws || ws.readyState!==1){
+      micBtn.disabled=true;
+      micBtn.className='btn mic';
+      micBtn.textContent=allowMic ? 'Mic: OFF (Connecting...)' : 'Phone Mic (Disabled by Host)';
+      return;
+    }
+    if(!allowMic){
+      micBtn.disabled=true;
+      micBtn.className='btn mic';
+      micBtn.textContent='Phone Mic (Disabled by Host)';
+      if(micOn) stopMic();
+      return;
+    }
+    micBtn.disabled=false;
+    if(micOn){
+      micBtn.className = speakingNow ? 'btn mic micSpeak' : 'btn mic micLive';
+      micBtn.textContent = speakingNow ? 'Mic: LIVE \u2022 Speaking (Tap to Mute)' : 'Mic: LIVE (Tap to Mute)';
+    }else{
+      micBtn.className='btn mic';
+      micBtn.textContent='Mic: OFF (Tap to Speak Everywhere)';
+    }
+  }
 
   vol.oninput=function(){ volV.textContent=vol.value+'%'; if(gainNode) gainNode.gain.value=(vol.value/100); };
   off.oninput=function(){ localOff=parseInt(off.value,10)||0; offV.textContent=localOff+' ms'; };
@@ -1186,8 +1646,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
 
   function triggerResync(){
     if(!running) return;
-    if(ctx && ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
-    if(iosKeepAlive){ try{ iosKeepAlive.play(); }catch(e){} }
+    unlockAudio();
     synced=false; needSnap=true; smoothErrMs=0; bestRtt=9999; pingSamples=[];
     badge.textContent='Syncing device...'; badge.classList.remove('ok');
     for(var k=0;k<10;k++) setTimeout(sendPing, k*25);
@@ -1209,6 +1668,124 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       if(p && p.catch) p.catch(function(){});
     }catch(e){}
   }
+
+  function ensureAudioContext(){
+    if(ctx) return;
+    var AC=window.AudioContext||window.webkitAudioContext;
+    try{ ctx=new AC({sampleRate:48000, latencyHint:'interactive'}); }
+    catch(e){ try{ ctx=new AC({sampleRate:48000}); }catch(e2){ ctx=new AC(); } }
+
+    b1=ctx.createBiquadFilter(); b2=ctx.createBiquadFilter(); b3=ctx.createBiquadFilter(); b4=ctx.createBiquadFilter();
+    eqPre=ctx.createGain(); gainNode=ctx.createGain();
+    gainNode.gain.value=vol.value/100;
+    procNode=ctx.createScriptProcessor(2048, 0, 2);
+    procNode.onaudioprocess=onAudioProcess;
+    procNode.connect(b1);
+    b1.connect(b2); b2.connect(b3); b3.connect(b4); b4.connect(eqPre); eqPre.connect(gainNode); gainNode.connect(ctx.destination);
+    applyEq(parseInt(eq.value,10)||0);
+  }
+
+  function unlockAudio(){
+    ensureAudioContext();
+    unlockIosAudio();
+    try{
+      var u=ctx.createBuffer(1, 1, 22050);
+      var us=ctx.createBufferSource();
+      us.buffer=u;
+      us.connect(ctx.destination);
+      us.start(0);
+    }catch(e){}
+    if(ctx && ctx.state!=='running'){
+      try{
+        var rp=ctx.resume();
+        if(rp && rp.then) rp.then(refreshMainButton).catch(function(){});
+      }catch(e){}
+    }
+    refreshMainButton();
+  }
+
+  function startMic(){
+    if(!allowMic){ updateMicUi(false); return; }
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      if(location.protocol!=='https:' && hasHttps){
+        stats.textContent='Opening secure HTTPS for phone microphone...';
+        location.href='https://'+location.host+'/?mic=1';
+      }else{
+        stats.textContent='Browser blocked mic on HTTP. Allow HTTPS on prompt and retry.';
+      }
+      return;
+    }
+    unlockAudio();
+    navigator.mediaDevices.getUserMedia({
+      audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}
+    }).then(function(stream){
+      if(!allowMic){
+        try{ stream.getTracks().forEach(function(t){t.stop();}); }catch(e){}
+        updateMicUi(false);
+        return;
+      }
+      micStream=stream;
+      micOn=true;
+      micSrc=ctx.createMediaStreamSource(stream);
+      micProc=ctx.createScriptProcessor(2048, 1, 1);
+      micMute=ctx.createGain();
+      micMute.gain.value=0;
+      var inRate=ctx.sampleRate||48000;
+      var step=inRate/16000.0;
+      var rPosM=0.0;
+      micProc.onaudioprocess=function(ev){
+        if(!micOn || !ws || ws.readyState!==1 || !allowMic) return;
+        var inp=ev.inputBuffer.getChannelData(0);
+        var n=inp.length;
+        var sum=0.0;
+        var outArr=[];
+        while(rPosM < n-1){
+          var i0=Math.floor(rPosM), frac=rPosM-i0;
+          var s=inp[i0] + (inp[i0+1]-inp[i0])*frac;
+          outArr.push(s);
+          sum += s*s;
+          rPosM += step;
+        }
+        rPosM -= n;
+        if(rPosM < 0) rPosM=0;
+        var cnt=outArr.length;
+        if(cnt<=0) return;
+        var rms=Math.sqrt(sum/cnt);
+        var spk=(rms > 0.012);
+        updateMicUi(spk);
+        var buf=new ArrayBuffer(4 + cnt*2);
+        var dv=new DataView(buf);
+        dv.setUint8(0, 2);
+        dv.setUint8(1, spk ? 1 : 0);
+        dv.setUint16(2, cnt, true);
+        for(var k=0;k<cnt;k++){
+          var v=Math.max(-1, Math.min(1, outArr[k]));
+          dv.setInt16(4 + k*2, Math.round(v*32767), true);
+        }
+        ws.send(buf);
+      };
+      micSrc.connect(micProc);
+      micProc.connect(micMute);
+      micMute.connect(ctx.destination);
+      if(ws && ws.readyState===1) ws.send(JSON.stringify({t:'mic', on:true}));
+      updateMicUi(false);
+    }).catch(function(err){
+      micOn=false;
+      updateMicUi(false);
+      stats.textContent='Mic permission denied or unavailable: '+(err && err.message ? err.message : 'blocked');
+    });
+  }
+
+  function stopMic(){
+    micOn=false;
+    if(micProc){ try{micProc.disconnect();}catch(e){} micProc=null; }
+    if(micSrc){ try{micSrc.disconnect();}catch(e){} micSrc=null; }
+    if(micMute){ try{micMute.disconnect();}catch(e){} micMute=null; }
+    if(micStream){ try{micStream.getTracks().forEach(function(t){t.stop();});}catch(e){} micStream=null; }
+    if(ws && ws.readyState===1){ try{ws.send(JSON.stringify({t:'mic', on:false}));}catch(e){} }
+    updateMicUi(false);
+  }
+  micBtn.onclick=function(){ if(micOn) stopMic(); else startMic(); };
 
   function onAudioProcess(ev){
     var out0=ev.outputBuffer.getChannelData(0);
@@ -1273,37 +1850,17 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     }
   }
 
-  function start(){
-    if(running){ stop(); return; }
-    running=true; playing=false; needSnap=false; synced=false; bestRtt=9999; pingSamples=[];
+  function connectWs(withGesture){
+    if(reconnTimer){ clearTimeout(reconnTimer); reconnTimer=null; }
+    if(running) return;
+    running=true; manualStop=false; playing=false; needSnap=false; synced=false; bestRtt=9999; pingSamples=[];
     wPos=0; rPos=0; lastPktEndWPos=0; lastPktEndServerMs=0; smoothErrMs=0; fadeIn=0;
-    go.textContent='Disconnect'; go.classList.add('stop');
     syncBtn.disabled=false;
     badge.textContent='Connecting & syncing...'; badge.classList.remove('ok');
 
-    unlockIosAudio();
-
-    var AC=window.AudioContext||window.webkitAudioContext;
-    try{ ctx=new AC({sampleRate:48000, latencyHint:'interactive'}); }
-    catch(e){ try{ ctx=new AC({sampleRate:48000}); }catch(e2){ ctx=new AC(); } }
-
-    try{
-      var u=ctx.createBuffer(1, 1, 22050);
-      var us=ctx.createBufferSource();
-      us.buffer=u;
-      us.connect(ctx.destination);
-      us.start(0);
-    }catch(e){}
-    if(ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
-
-    b1=ctx.createBiquadFilter(); b2=ctx.createBiquadFilter(); b3=ctx.createBiquadFilter(); b4=ctx.createBiquadFilter();
-    eqPre=ctx.createGain(); gainNode=ctx.createGain();
-    gainNode.gain.value=vol.value/100;
-    procNode=ctx.createScriptProcessor(2048, 0, 2);
-    procNode.onaudioprocess=onAudioProcess;
-    procNode.connect(b1);
-    b1.connect(b2); b2.connect(b3); b3.connect(b4); b4.connect(eqPre); eqPre.connect(gainNode); gainNode.connect(ctx.destination);
-    applyEq(parseInt(eq.value,10)||0);
+    if(withGesture){ unlockAudio(); }
+    else{ ensureAudioContext(); }
+    refreshMainButton();
 
     if(navigator.wakeLock){ try{ navigator.wakeLock.request('screen').then(function(w){wakeLock=w;}).catch(function(){}); }catch(e){} }
 
@@ -1314,13 +1871,24 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       sendHello();
       for(var i=0;i<6;i++) setTimeout(sendPing, i*35);
       pingTimer=setInterval(sendPing, 6000);
+      updateMicUi(false);
     };
     ws.onmessage=function(ev){
-      if(ctx && ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
       if(typeof ev.data==='string'){
         var d=JSON.parse(ev.data);
+        if(typeof d.num==='number') setSlotDisplay(d.num);
+        if(typeof d.allowMic==='boolean') allowMic=d.allowMic;
+        if(typeof d.hasHttps==='boolean') hasHttps=d.hasHttps;
         if(typeof d.buf==='number') targetBufMs=d.buf;
         if(!eqCustom && typeof d.eq==='number'){ eq.value=String(d.eq); applyEq(d.eq); }
+        updateMicUi(false);
+        if(d.t==='welcome'){
+          if(allowMic && location.search.indexOf('mic=1')>=0 && !micOn && ctx && ctx.state==='running'){
+            startMic();
+          }
+          return;
+        }
+        if(d.t==='cfg'){ return; }
         if(d.t==='resync'){ triggerResync(); return; }
         if(d.t==='pong'){
           var t1=performance.now(), t0=pings[d.c]; delete pings[d.c];
@@ -1336,10 +1904,12 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
               bestRtt=Math.min(bestRtt, best.rtt);
               synced=true;
             }
-            badge.textContent='Synced \u2022 '+(d.cnt||1)+' phone(s) online';
+            var tag=(slotNum>0 ? ('Phone #'+slotNum+' \u2022 ') : '');
+            badge.textContent=tag+'Synced ('+(d.cnt||1)+' online)';
             badge.classList.add('ok');
             var stName=(ctx ? ctx.state : 'off');
-            stats.textContent='RTT: '+rtt.toFixed(1)+' ms | Buf: '+targetBufMs+' ms | Audio: '+stName;
+            stats.textContent='RTT: '+rtt.toFixed(1)+' ms | Buf: '+targetBufMs+' ms | Sound: '+stName;
+            refreshMainButton();
           }
         }
         return;
@@ -1363,11 +1933,19 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       lastPktEndWPos=wPos;
       lastPktEndServerMs=pkt.playAtMs + (n * 1000.0 / 48000.0);
     };
-    ws.onclose=function(){ if(running) stop(); };
+    ws.onclose=function(){
+      var wasManual=manualStop;
+      stopInternal();
+      if(!wasManual){
+        badge.textContent='Reconnecting...';
+        reconnTimer=setTimeout(function(){ connectWs(false); }, 1500);
+      }
+    };
   }
 
-  function stop(){
+  function stopInternal(){
     running=false; playing=false;
+    stopMic();
     if(pingTimer){ clearInterval(pingTimer); pingTimer=null; }
     if(ws){ try{ws.close();}catch(e){} ws=null; }
     if(procNode){ try{procNode.disconnect();}catch(e){} procNode=null; }
@@ -1375,18 +1953,38 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     if(iosKeepAlive){ try{iosKeepAlive.pause();}catch(e){} }
     if(wakeLock){ try{wakeLock.release();}catch(e){} wakeLock=null; }
     syncBtn.disabled=true;
-    go.textContent='Tap to Listen & Auto-Sync'; go.classList.remove('stop');
+    refreshMainButton();
+    updateMicUi(false);
     badge.textContent='Disconnected'; badge.classList.remove('ok');
     stats.textContent='Tap above to reconnect';
   }
 
+  function stopManual(){
+    manualStop=true;
+    if(reconnTimer){ clearTimeout(reconnTimer); reconnTimer=null; }
+    stopInternal();
+  }
+
+  go.onclick=function(){
+    if(!running){ connectWs(true); return; }
+    if(ctx && ctx.state!=='running'){ unlockAudio(); return; }
+    stopManual();
+  };
+
+  function firstGestureUnlock(){
+    if(running && (!ctx || ctx.state!=='running')) unlockAudio();
+  }
+  document.addEventListener('touchstart', firstGestureUnlock, {once:true, passive:true});
+  document.addEventListener('click', firstGestureUnlock, {once:true});
+
   document.addEventListener('visibilitychange', function(){
     if(running && !document.hidden && ctx && ctx.state!=='running'){
-      try{ ctx.resume(); }catch(e){}
-      if(iosKeepAlive){ try{ iosKeepAlive.play(); }catch(e){} }
+      unlockAudio();
     }
   });
-  go.onclick=start;
+
+  // Auto-connect immediately on QR scan so phone gets #1/#2/#3 ID and syncs automatically
+  connectWs(false);
 })();
 </script>
 </body>

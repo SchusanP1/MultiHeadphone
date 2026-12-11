@@ -75,9 +75,9 @@ namespace MultiHeadphone
                 activeSlots[i].MutedForSync = true;
             }
 
-            const double ultraChirpSec = 0.060;
-            const double ultraF0 = 18000.0;
-            const double ultraF1 = 19800.0;
+            const double ultraChirpSec = 0.100;
+            const double ultraF0 = 17200.0;
+            const double ultraF1 = 19000.0;
             float[] chirp48k = BuildLogChirp(Sr, ultraChirpSec, ultraF0, ultraF1);
 
             Thread feederThread = null;
@@ -178,10 +178,10 @@ namespace MultiHeadphone
                     return res;
                 }
 
-                // 5. Analyze the SINGLE continuous recording at full micRate with 16.8 kHz high-pass filter
+                // 5. Analyze the SINGLE continuous recording at full micRate with 16.0 kHz high-pass filter
                 if (progress != null) progress("Sync Audio: calculating exact alignment...");
-                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16800.0);
-                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, ultraChirpSec, ultraF0, ultraF1), micRate, 16800.0);
+                float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, 16000.0);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, ultraChirpSec, ultraF0, ultraF1), micRate, 16000.0);
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -284,8 +284,9 @@ namespace MultiHeadphone
         }
 
         /// <summary>
-        /// Fast (~2s), inaudible ultrasonic acoustic alignment WHILE music continues playing uninterrupted.
-        /// Uses pure 18.0-19.8 kHz ultrasonic sweeps with gentle Hann envelope so it stays completely silent to human ears.
+        /// Fast (~2.5s), inaudible ultrasonic acoustic alignment WHILE music continues playing uninterrupted.
+        /// Uses pure 17.2-19.0 kHz ultrasonic sweeps with smooth 120ms Hann envelope so it stays silent to human ears
+        /// while remaining cleanly detectable across laptop speakers/mics and Bluetooth codecs.
         /// </summary>
         public static AutoSyncResult MeasureLiveFast(AudioEngine engine, List<OutputSlotConfig> slots, Action<string> progress)
         {
@@ -332,7 +333,7 @@ namespace MultiHeadphone
             bool[] finalDet;
             string err1;
             if (progress != null) progress("Syncing (ultrasonic, music keeps playing)...");
-            MeasureLiveBand(engine, activeSlots, micId, 18000.0, 19800.0, 16800.0, out finalLag, out finalDet, out err1);
+            MeasureLiveBand(engine, activeSlots, micId, 17200.0, 19000.0, 16000.0, out finalLag, out finalDet, out err1);
             if (!string.IsNullOrEmpty(err1))
             {
                 res.Message = err1;
@@ -376,9 +377,9 @@ namespace MultiHeadphone
             detected = new bool[n];
             err = null;
 
-            const double liveChirpSec = 0.065;
+            const double liveChirpSec = 0.120;
             const int rounds = 3;
-            const double chirpAmp = 0.18;
+            const double chirpAmp = 0.24;
             float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, f0, f1, chirpAmp);
 
             Thread micThread = null;
@@ -423,7 +424,7 @@ namespace MultiHeadphone
                         activeSlots[i].LiveChirpActive = true;
 
                         long tick = 0;
-                        for (int w = 0; w < 120; w++)
+                        for (int w = 0; w < 220; w++)
                         {
                             tick = Interlocked.Read(ref activeSlots[i].LiveChirpEmitTick);
                             if (tick > 0) break;
@@ -432,7 +433,7 @@ namespace MultiHeadphone
                         emitTicks[i, r] = tick;
                         emitPadSec[i, r] = activeSlots[i].LiveChirpEmitPaddingSec;
 
-                        Thread.Sleep(520);
+                        Thread.Sleep(560);
                         activeSlots[i].LiveChirpActive = false;
                     }
                 }
@@ -477,7 +478,7 @@ namespace MultiHeadphone
                         double snr;
                         double ncc;
                         if (FindChirpPeakRefined(recFull, refChirp, refEnergy, sStart, sEnd, micRate, out refinedIdx, out snr, out ncc)
-                            && ((ncc >= 0.13 && snr >= 1.55) || (ncc >= 0.095 && snr >= 1.9)))
+                            && ((ncc >= 0.095 && snr >= 1.48) || (ncc >= 0.075 && snr >= 1.75)))
                         {
                             double lag = (refinedIdx - nominalIdx) * (1000.0 / micRate);
                             lags.Add(lag);
@@ -495,7 +496,7 @@ namespace MultiHeadphone
                         List<double> cur = new List<double>();
                         for (int b = 0; b < lags.Count; b++)
                         {
-                            if (Math.Abs(lags[b] - lags[a]) <= 22.0) cur.Add(lags[b]);
+                            if (Math.Abs(lags[b] - lags[a]) <= 24.0) cur.Add(lags[b]);
                         }
                         if (cur.Count > bestCluster.Count) bestCluster = cur;
                     }
@@ -506,7 +507,7 @@ namespace MultiHeadphone
                         medianLagMs[i] = bestCluster[bestCluster.Count / 2];
                         detected[i] = true;
                     }
-                    else if (bestSingleScore >= 0.28)
+                    else if (bestSingleScore >= 0.24)
                     {
                         medianLagMs[i] = bestSingleLag;
                         detected[i] = true;

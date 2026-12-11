@@ -1710,11 +1710,39 @@ namespace MultiHeadphone
 
         void RunLiveAutoSync(bool isBackground)
         {
-            if (isAutoSyncing || !engine.IsSharing) return;
+            if (isAutoSyncing) return;
+
+            int phoneCnt = phoneServer.ConnectedCount;
+            bool syncedPhones = false;
+            if (phoneCnt > 0)
+            {
+                phoneServer.TriggerClientResync(null);
+                syncedPhones = true;
+            }
+
+            if (!engine.IsSharing)
+            {
+                if (syncedPhones && !isBackground)
+                    SetStatus(Theme.Good, "Synced all connected Wi-Fi phones (" + phoneCnt + ")!");
+                return;
+            }
+
+            if (CountConnectedOutputSlots() < 2)
+            {
+                if (syncedPhones)
+                {
+                    if (!isBackground)
+                        SetStatus(Theme.Good, "Synced all connected Wi-Fi phones (" + phoneCnt + ")!");
+                    return;
+                }
+            }
+
             isAutoSyncing = true;
             UpdateButtons();
             if (!isBackground)
-                SetStatus(Theme.Accent, "Syncing live (music keeps playing)...");
+                SetStatus(Theme.Accent, syncedPhones
+                    ? "Syncing speakers + " + phoneCnt + " Wi-Fi phone(s)..."
+                    : "Syncing live (music keeps playing)...");
 
             List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
             System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
@@ -1734,6 +1762,7 @@ namespace MultiHeadphone
                         BeginInvoke(new Action(delegate
                         {
                             isAutoSyncing = false;
+                            string phoneTag = syncedPhones ? (" + " + phoneCnt + " phone(s)") : "";
                             if (result.Success && result.DelaysMs != null)
                             {
                                 int threshold = isBackground ? 3 : 1;
@@ -1750,16 +1779,17 @@ namespace MultiHeadphone
                                 {
                                     RebuildCardsOnly();
                                     SaveSettings();
-                                    SetStatus(Theme.Good, result.Message);
+                                    SetStatus(Theme.Good, result.Message + phoneTag);
                                 }
                                 else
                                 {
-                                    SetStatus(Theme.Good, "In sync (" + result.Message + ")");
+                                    SetStatus(Theme.Good, "In sync (" + result.Message + ")" + phoneTag);
                                 }
                             }
                             else if (!string.IsNullOrEmpty(result.Message))
                             {
-                                SetStatus(isBackground ? Theme.Muted : Theme.Warn, result.Message);
+                                string msg = syncedPhones ? (result.Message + " (Wi-Fi phones synced)") : result.Message;
+                                SetStatus(isBackground ? Theme.Muted : Theme.Warn, msg);
                             }
                             UpdateButtons();
                         }));
@@ -1870,6 +1900,10 @@ namespace MultiHeadphone
                         {
                             int pt;
                             if (int.TryParse(v, out pt) && pt >= 0 && pt <= 6) phoneServer.DefaultToneMode = pt;
+                        }
+                        else if (k == "AllowPhoneMics")
+                        {
+                            phoneServer.SetAllowPhoneMics(v == "1");
                         }
                         else if (k == "MicVolume")
                         {
@@ -2002,6 +2036,7 @@ namespace MultiHeadphone
                 sb.AppendLine("PhoneBufferMs=" + phoneServer.TargetBufferMs);
                 sb.AppendLine("PhoneSyncOffsetMs=" + phoneServer.SyncOffsetMs);
                 sb.AppendLine("PhoneDefaultTone=" + phoneServer.DefaultToneMode);
+                sb.AppendLine("AllowPhoneMics=" + (phoneServer.AllowPhoneMics ? "1" : "0"));
                 sb.AppendLine("MicVolume=" + micVolSlider.Value);
                 sb.AppendLine("MicEchoCancel=" + (micEchoChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));

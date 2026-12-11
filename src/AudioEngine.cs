@@ -383,6 +383,7 @@ namespace MultiHeadphone
         public string ActiveCaptureDeviceId { get { return activeCaptureDeviceId; } }
         internal StereoRingBuffer ActiveRing { get { return ring; } }
         internal StereoRingBuffer ActiveMicRing { get { return micRunning ? micRing : null; } }
+        internal readonly StereoRingBuffer PhoneMicRing = new StereoRingBuffer(48000);
 
         public event Action<string> StatusError;
         public event Action<int> MasterVolumeChanged;
@@ -774,6 +775,10 @@ namespace MultiHeadphone
 
                 while (running && !testing)
                 {
+                    if (slot.LiveChirpActive && slot.LiveChirp != null)
+                    {
+                        PlayOneShotChirp(slot);
+                    }
                     int curVol = slot.VolumePercent;
                     int curCh = slot.Channel;
                     if (hasStereo && (curVol != lastVol || curCh != lastCh))
@@ -791,7 +796,7 @@ namespace MultiHeadphone
                         lastVol = curVol;
                         lastCh = curCh;
                     }
-                    Thread.Sleep(30);
+                    Thread.Sleep(10);
                 }
             }
             catch { }
@@ -810,6 +815,113 @@ namespace MultiHeadphone
                 if (epVol != null) Marshal.ReleaseComObject(epVol);
                 if (dev != null) Marshal.ReleaseComObject(dev);
                 if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        static void PlayOneShotChirp(OutputSlotConfig slot)
+        {
+            float[] chirp = slot.LiveChirp;
+            if (chirp == null || chirp.Length == 0 || string.IsNullOrEmpty(slot.DeviceId))
+            {
+                slot.LiveChirpActive = false;
+                return;
+            }
+
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IAudioClient client = null;
+            IAudioRenderClient render = null;
+            IntPtr fmt = IntPtr.Zero;
+
+            try
+            {
+                en = AudioDevices.CreateEnumerator();
+                if (en.GetDevice(slot.DeviceId, out dev) != 0 || dev == null) return;
+
+                Guid iidClient = AudioGuids.IID_IAudioClient;
+                object obj;
+                if (dev.Activate(ref iidClient, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj) != 0 || obj == null) return;
+                client = (IAudioClient)obj;
+                obj = null;
+
+                if (client.GetMixFormat(out fmt) != 0 || fmt == IntPtr.Zero) return;
+                WaveFormatEx wf = (WaveFormatEx)Marshal.PtrToStructure(fmt, typeof(WaveFormatEx));
+                bool isFloat = AudioDevices.IsFloatFormat(fmt);
+                int outChannels = Math.Max(1, (int)wf.Channels);
+                int outRate = wf.SamplesPerSec > 0 ? (int)wf.SamplesPerSec : 48000;
+                int bytesPerSample = Math.Max(1, wf.BitsPerSample / 8);
+
+                if (client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.None, 300000, 0, fmt, IntPtr.Zero) != 0)
+                    return;
+
+                uint bufferFrameCount;
+                client.GetBufferSize(out bufferFrameCount);
+
+                Guid iidRen = AudioGuids.IID_IAudioRenderClient;
+                if (client.GetService(ref iidRen, out obj) != 0 || obj == null) return;
+                render = (IAudioRenderClient)obj;
+                obj = null;
+
+                if (client.Start() != 0) return;
+
+                double step = (outRate > 0) ? ((double)slot.LiveChirpRate / outRate) : 1.0;
+                float sGain = Math.Max(0.60f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)));
+                double pos = 0.0;
+                bool markedEmit = false;
+                byte[] buf = new byte[bufferFrameCount * wf.BlockAlign];
+
+                while (pos < chirp.Length && slot.LiveChirpActive)
+                {
+                    uint padding;
+                    if (client.GetCurrentPadding(out padding) != 0) break;
+                    uint avail = bufferFrameCount > padding ? (bufferFrameCount - padding) : 0;
+                    if (avail == 0) { Thread.Sleep(1); continue; }
+
+                    IntPtr ptr;
+                    if (render.GetBuffer(avail, out ptr) != 0) break;
+                    try
+                    {
+                        if (!markedEmit)
+                        {
+                            markedEmit = true;
+                            slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
+                            Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
+                        }
+                        int n = (int)avail;
+                        int needBytes = n * wf.BlockAlign;
+                        if (buf.Length < needBytes) buf = new byte[needBytes];
+                        int off = 0;
+                        for (int i = 0; i < n; i++)
+                        {
+                            float v = 0f;
+                            int idx = (int)pos;
+                            if (idx < chirp.Length)
+                            {
+                                v = chirp[idx] * 0.95f * sGain;
+                                if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
+                                pos += step;
+                            }
+                            EncodeSampleFrame(buf, ref off, v, v, outChannels, bytesPerSample, isFloat);
+                        }
+                        Marshal.Copy(buf, 0, ptr, needBytes);
+                    }
+                    finally
+                    {
+                        render.ReleaseBuffer(avail, AudioClientBufferFlags.None);
+                    }
+                }
+                Thread.Sleep(40);
+            }
+            catch { }
+            finally
+            {
+                slot.LiveChirpActive = false;
+                if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
+                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                if (render != null) { try { Marshal.FinalReleaseComObject(render); } catch { } render = null; }
+                if (client != null) { try { Marshal.FinalReleaseComObject(client); } catch { } client = null; }
+                if (dev != null) { try { Marshal.FinalReleaseComObject(dev); } catch { } dev = null; }
+                if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } en = null; }
             }
         }
 
@@ -1484,6 +1596,8 @@ namespace MultiHeadphone
                 double avgDrift = 0;
                 bool micLocked = false;
                 double micReadPos = 0;
+                bool phoneMicLocked = false;
+                double phoneMicReadPos = 0;
                 int lastLatencyMs = slot.LatencyMs;
                 int lastPreset = -1;
                 int lastTone = -1;
@@ -1530,6 +1644,8 @@ namespace MultiHeadphone
                     bool stale = !testing && (rb.SecondsSinceLastWrite > 0.075);
                     StereoRingBuffer micRb = ActiveMicRing;
                     bool micActiveNow = !testing && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
+                    StereoRingBuffer pMicRb = PhoneMicRing;
+                    bool phoneMicActiveNow = !testing && pMicRb != null && pMicRb.SecondsSinceLastWrite < 0.14 && pMicRb.WritePosition >= 1600;
                     if (stale || rb.WritePosition < baseDelayFrames + avail * rateRatio)
                     {
                         float[] silentChirp = slot.LiveChirpActive ? slot.LiveChirp : null;
@@ -1549,7 +1665,7 @@ namespace MultiHeadphone
                                         slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
                                         Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
                                     }
-                                    float sGain = Math.Max(0.45f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
+                                    float sGain = Math.Max(0.60f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
                                     int sOff = 0;
                                     for (int i = 0; i < nSilent; i++)
                                     {
@@ -1559,7 +1675,7 @@ namespace MultiHeadphone
                                             int cIdx = (int)slot.LiveChirpPos;
                                             if (cIdx < silentChirp.Length)
                                             {
-                                                cVal = silentChirp[cIdx] * 0.85f * sGain;
+                                                cVal = silentChirp[cIdx] * 0.95f * sGain;
                                                 if (cVal > 1f) cVal = 1f; else if (cVal < -1f) cVal = -1f;
                                                 slot.LiveChirpPos += stepSilent;
                                             }
@@ -1578,19 +1694,41 @@ namespace MultiHeadphone
                                 }
                             }
                         }
-                        else if (micActiveNow)
+                        else if (micActiveNow || phoneMicActiveNow)
                         {
-                            double micRateRatio = (double)micRb.SampleRate / outRate;
-                            double micBase = micRb.SampleRate * 0.030;
-                            double micTarget = micRb.EstimatedWritePositionNow + (padding * micRateRatio) - micBase;
-                            double micMax = micRb.WritePosition - (avail * micRateRatio) - 16.0;
-                            if (micTarget > micMax) micTarget = micMax;
-                            if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.060)
+                            double micStep = 0.0;
+                            if (micActiveNow)
                             {
-                                micReadPos = micTarget;
-                                micLocked = true;
+                                double micRateRatio = (double)micRb.SampleRate / outRate;
+                                double micBase = micRb.SampleRate * 0.030;
+                                double micTarget = micRb.EstimatedWritePositionNow + (padding * micRateRatio) - micBase;
+                                double micMax = micRb.WritePosition - (avail * micRateRatio) - 16.0;
+                                if (micTarget > micMax) micTarget = micMax;
+                                if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.060)
+                                {
+                                    micReadPos = micTarget;
+                                    micLocked = true;
+                                }
+                                micStep = micRateRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.4))));
                             }
-                            double micStep = micRateRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.4))));
+                            else { micLocked = false; }
+
+                            double pMicStep = 0.0;
+                            if (phoneMicActiveNow)
+                            {
+                                double pRatio = (double)pMicRb.SampleRate / outRate;
+                                double pTarget = pMicRb.EstimatedWritePositionNow + (padding * pRatio) - (pMicRb.SampleRate * 0.035);
+                                double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
+                                if (pTarget > pMax) pTarget = pMax;
+                                if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.075)
+                                {
+                                    phoneMicReadPos = pTarget;
+                                    phoneMicLocked = true;
+                                }
+                                pMicStep = pRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.4))));
+                            }
+                            else { phoneMicLocked = false; }
+
                             IntPtr mPtr;
                             if (render.GetBuffer(avail, out mPtr) == 0)
                             {
@@ -1606,11 +1744,25 @@ namespace MultiHeadphone
                                     int mOff = 0;
                                     for (int i = 0; i < nm; i++)
                                     {
-                                        float mL, mR;
-                                        micRb.SampleInterpolated(micReadPos, out mL, out mR);
-                                        micReadPos += micStep;
-                                        float oL = SoftLimit(mL * mg) * sGain;
-                                        float oR = SoftLimit(mR * mg) * sGain;
+                                        float mixL = 0f, mixR = 0f;
+                                        if (micActiveNow)
+                                        {
+                                            float mL, mR;
+                                            micRb.SampleInterpolated(micReadPos, out mL, out mR);
+                                            micReadPos += micStep;
+                                            mixL += mL * mg;
+                                            mixR += mR * mg;
+                                        }
+                                        if (phoneMicActiveNow)
+                                        {
+                                            float pmL, pmR;
+                                            pMicRb.SampleInterpolated(phoneMicReadPos, out pmL, out pmR);
+                                            phoneMicReadPos += pMicStep;
+                                            mixL += pmL * 1.15f;
+                                            mixR += pmR * 1.15f;
+                                        }
+                                        float oL = SoftLimit(mixL) * sGain;
+                                        float oR = SoftLimit(mixR) * sGain;
                                         if (oL > 1f) oL = 1f; else if (oL < -1f) oL = -1f;
                                         if (oR > 1f) oR = 1f; else if (oR < -1f) oR = -1f;
                                         EncodeSampleFrame(outBytes, ref mOff, oL, oR, outChannels, bytesPerSample, isFloat);
@@ -1626,6 +1778,7 @@ namespace MultiHeadphone
                         else
                         {
                             micLocked = false;
+                            phoneMicLocked = false;
                             IntPtr sPtr;
                             if (render.GetBuffer(avail, out sPtr) == 0)
                                 render.ReleaseBuffer(avail, AudioClientBufferFlags.Silent);
@@ -1845,6 +1998,25 @@ namespace MultiHeadphone
                             micLocked = false;
                         }
 
+                        double phoneMicStepPlay = 0.0;
+                        if (phoneMicActiveNow)
+                        {
+                            double pRatio = (double)pMicRb.SampleRate / outRate;
+                            double pTarget = pMicRb.EstimatedWritePositionNow + (padding * pRatio) - (pMicRb.SampleRate * 0.035);
+                            double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
+                            if (pTarget > pMax) pTarget = pMax;
+                            if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.075)
+                            {
+                                phoneMicReadPos = pTarget;
+                                phoneMicLocked = true;
+                            }
+                            phoneMicStepPlay = pRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.4))));
+                        }
+                        else
+                        {
+                            phoneMicLocked = false;
+                        }
+
                         for (int i = 0; i < n; i++)
                         {
                             float sL, sR;
@@ -1939,14 +2111,29 @@ namespace MultiHeadphone
                             }
                             else
                             {
-                                if (micActiveNow)
+                                if (micActiveNow || phoneMicActiveNow)
                                 {
-                                    float mL, mR;
-                                    micRb.SampleInterpolated(micReadPos, out mL, out mR);
-                                    micReadPos += micStepPlay;
-                                    float duck = MicDuckFactor;
-                                    oL = SoftLimit(oL * duck + mL * micGainPlay);
-                                    oR = SoftLimit(oR * duck + mR * micGainPlay);
+                                    float addL = 0f, addR = 0f;
+                                    if (micActiveNow)
+                                    {
+                                        float mL, mR;
+                                        micRb.SampleInterpolated(micReadPos, out mL, out mR);
+                                        micReadPos += micStepPlay;
+                                        addL += mL * micGainPlay;
+                                        addR += mR * micGainPlay;
+                                    }
+                                    if (phoneMicActiveNow)
+                                    {
+                                        float pmL, pmR;
+                                        pMicRb.SampleInterpolated(phoneMicReadPos, out pmL, out pmR);
+                                        phoneMicReadPos += phoneMicStepPlay;
+                                        addL += pmL * 1.15f;
+                                        addR += pmR * 1.15f;
+                                    }
+                                    float duck = micActiveNow ? MicDuckFactor : 1.0f;
+                                    if (phoneMicActiveNow && duck > 0.65f) duck = 0.65f;
+                                    oL = SoftLimit(oL * duck + addL);
+                                    oR = SoftLimit(oR * duck + addR);
                                 }
                                 oL *= gain;
                                 oR *= gain;
@@ -1957,7 +2144,7 @@ namespace MultiHeadphone
                                 int cIdx = (int)slot.LiveChirpPos;
                                 if (cIdx < liveChirp.Length)
                                 {
-                                    float cVal = liveChirp[cIdx] * 0.85f * Math.Max(0.45f, gain);
+                                    float cVal = liveChirp[cIdx] * 0.95f * Math.Max(0.60f, gain);
                                     oL += cVal;
                                     oR += cVal;
                                     slot.LiveChirpPos += liveChirpStep;

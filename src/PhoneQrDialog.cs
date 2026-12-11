@@ -35,10 +35,13 @@ namespace MultiHeadphone
         Label offsetValLbl;
         ActionButton firewallBtn;
         ActionButton hotspotBtn;
+        CheckBox allowPhoneMicChk;
         Label noteLbl;
         System.Windows.Forms.Timer refreshTimer;
+        int timerTickCount;
         bool suppressEvents;
         string lastAdapterSig = "";
+        string lastClientsSig = "";
         string activeIp = "";
         bool hadHotspotIp;
 
@@ -61,9 +64,9 @@ namespace MultiHeadphone
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            MinimumSize = new Size(420, 560);
+            MinimumSize = new Size(420, 620);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(480, 690);
+            ClientSize = new Size(480, 720);
             DoubleBuffered = true;
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
@@ -76,10 +79,12 @@ namespace MultiHeadphone
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
 
             refreshTimer = new System.Windows.Forms.Timer();
-            refreshTimer.Interval = 1000;
+            refreshTimer.Interval = 350;
             refreshTimer.Tick += delegate
             {
-                CheckNetworkChanged();
+                timerTickCount++;
+                if (timerTickCount % 3 == 0) CheckNetworkChanged();
+                RefreshUrlSchemeIfCertReady();
                 RefreshClients();
             };
             refreshTimer.Start();
@@ -149,6 +154,9 @@ namespace MultiHeadphone
             clientsList.ForeColor = Theme.Text;
             clientsList.BorderStyle = BorderStyle.FixedSingle;
             clientsList.Font = Theme.Font(8.75f, FontStyle.Regular);
+            clientsList.DrawMode = DrawMode.OwnerDrawFixed;
+            clientsList.ItemHeight = 24;
+            clientsList.DrawItem += DrawClientListItem;
 
             syncOneBtn = new ActionButton();
             syncOneBtn.Text = "Sync Selected";
@@ -293,6 +301,35 @@ namespace MultiHeadphone
                 if (settingsChanged != null) settingsChanged();
             };
 
+            allowPhoneMicChk = new CheckBox();
+            allowPhoneMicChk.Text = "Allow Phone Mics (Phones can speak to PC & all phones)";
+            allowPhoneMicChk.AutoSize = false;
+            allowPhoneMicChk.ForeColor = Theme.Text;
+            allowPhoneMicChk.BackColor = Theme.Bg;
+            allowPhoneMicChk.Font = Theme.Font(8.75f, FontStyle.Bold);
+            suppressEvents = true;
+            allowPhoneMicChk.Checked = server.AllowPhoneMics;
+            suppressEvents = false;
+            allowPhoneMicChk.CheckedChanged += delegate
+            {
+                if (suppressEvents) return;
+                server.SetAllowPhoneMics(allowPhoneMicChk.Checked);
+                UpdateQr();
+                if (settingsChanged != null) settingsChanged();
+                if (allowPhoneMicChk.Checked)
+                {
+                    noteLbl.ForeColor = Theme.Good;
+                    noteLbl.Text = PhoneStreamServer.HasTlsCertificate
+                        ? "Phone Mics ALLOWED (HTTPS). Tap 'Proceed' once on phone for mic access."
+                        : "Phone Mics ALLOWED. Preparing HTTPS QR...";
+                }
+                else
+                {
+                    noteLbl.ForeColor = Theme.Muted;
+                    noteLbl.Text = "Phone Mics disabled (instant HTTP QR - zero browser warning).";
+                }
+            };
+
             firewallBtn = new ActionButton();
             firewallBtn.Text = "Allow Firewall (Admin)";
             firewallBtn.FillColor = Theme.InputBg;
@@ -356,7 +393,7 @@ namespace MultiHeadphone
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
                 offLbl, offsetSlider, offsetValLbl,
-                firewallBtn, hotspotBtn, noteLbl
+                allowPhoneMicChk, firewallBtn, hotspotBtn, noteLbl
             });
 
             LayoutControls();
@@ -372,9 +409,9 @@ namespace MultiHeadphone
             hdr.Location = new Point(pad, 12);
             adapterCombo.Bounds = new Rectangle(pad, 32, innerW, 28);
 
-            // Fixed space: top 64px + url/count/sync/settings/buttons/note = 270px below QR+list -> 334px total
-            int availFlex = Math.Max(214, ClientSize.Height - 334);
-            int qrSide = Math.Max(150, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.72)));
+            // Fixed vertical budget outside QR & clientsList = 360px
+            int availFlex = Math.Max(214, ClientSize.Height - 360);
+            int qrSide = Math.Max(150, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.68)));
             if (availFlex - qrSide < 64) qrSide = Math.Max(150, availFlex - 64);
             int listH = Math.Max(64, availFlex - qrSide);
 
@@ -410,6 +447,9 @@ namespace MultiHeadphone
             offsetValLbl.Bounds = new Rectangle(pad + innerW - 64, y, 64, 22);
             offsetSlider.Bounds = new Rectangle(pad + 132, y, innerW - 200, 22);
             y += 30;
+
+            allowPhoneMicChk.Bounds = new Rectangle(pad, y, innerW, 22);
+            y += 28;
 
             int fwW = Math.Min(196, (innerW - 8) * 58 / 100);
             firewallBtn.Bounds = new Rectangle(pad, y, fwW, 28);
@@ -500,12 +540,28 @@ namespace MultiHeadphone
             }
         }
 
+        string BuildQrUrl(string ip)
+        {
+            bool useHttps = allowPhoneMicChk != null && allowPhoneMicChk.Checked && PhoneStreamServer.HasTlsCertificate;
+            return (useHttps ? "https://" : "http://") + ip + ":" + server.Port;
+        }
+
+        void RefreshUrlSchemeIfCertReady()
+        {
+            if (string.IsNullOrEmpty(activeIp) || urlLbl == null) return;
+            string want = BuildQrUrl(activeIp);
+            if (!string.Equals(want, urlLbl.Text, StringComparison.Ordinal))
+            {
+                UpdateQr();
+            }
+        }
+
         void UpdateQr()
         {
             AdapterChoice ac = adapterCombo.SelectedItem as AdapterChoice;
             if (ac == null) return;
             activeIp = ac.Ip;
-            string url = "http://" + ac.Ip + ":" + server.Port;
+            string url = BuildQrUrl(ac.Ip);
             urlLbl.Text = url;
             try
             {
@@ -565,11 +621,68 @@ namespace MultiHeadphone
             firewallBtn.Invalidate();
         }
 
+        void DrawClientListItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= clientsList.Items.Count) return;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            Color bg = selected ? Theme.InputHover : Theme.Card;
+            using (SolidBrush br = new SolidBrush(bg))
+                e.Graphics.FillRectangle(br, e.Bounds);
+
+            if (displayedClients.Count == 0 || e.Index >= displayedClients.Count)
+            {
+                string emptyTxt = clientsList.Items[e.Index].ToString();
+                TextRenderer.DrawText(e.Graphics, emptyTxt, clientsList.Font,
+                    new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 12, e.Bounds.Height),
+                    Theme.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                return;
+            }
+
+            PhoneClientInfo c = displayedClients[e.Index];
+            string name = !string.IsNullOrEmpty(c.DeviceName) ? c.DeviceName : "Phone";
+            string rttStr = c.RttMs > 0 ? ("RTT " + Math.Round(c.RttMs) + " ms") : "syncing...";
+            string mainText = "Phone " + c.SlotNumber + "  \u2022  " + name + "  [" + c.RemoteIp + "]  \u2022  " + rttStr;
+
+            string micTag = c.IsSpeaking ? "MIC SPEAKING" : (c.MicEnabled ? "MIC ON" : "");
+            int rightReserve = string.IsNullOrEmpty(micTag) ? 8 : 112;
+
+            Color mainColor = c.IsSpeaking ? Theme.Good : Theme.Text;
+            TextRenderer.DrawText(e.Graphics, mainText, clientsList.Font,
+                new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(40, e.Bounds.Width - rightReserve - 8), e.Bounds.Height),
+                mainColor, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            if (!string.IsNullOrEmpty(micTag))
+            {
+                Rectangle tagRect = new Rectangle(e.Bounds.Right - 106, e.Bounds.Y + 3, 100, e.Bounds.Height - 6);
+                Color badgeBg = c.IsSpeaking ? Theme.TestActiveBg : Theme.WarnBg;
+                Color badgeFg = c.IsSpeaking ? Color.White : Theme.Warn;
+                using (SolidBrush bb = new SolidBrush(badgeBg))
+                    e.Graphics.FillRectangle(bb, tagRect);
+                using (Font bf = Theme.Font(7.75f, FontStyle.Bold))
+                    TextRenderer.DrawText(e.Graphics, micTag, bf, tagRect, badgeFg,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+
         public void RefreshClients()
         {
             if (IsDisposed) return;
             List<PhoneClientInfo> list = server.GetConnectedClients();
             countLbl.Text = "Connected: " + list.Count + " / " + PhoneStreamServer.MaxClients + " phones  \u2022  Port " + server.Port;
+
+            StringBuilder sig = new StringBuilder();
+            for (int i = 0; i < list.Count; i++)
+            {
+                PhoneClientInfo c = list[i];
+                sig.Append(c.Id).Append('#').Append(c.SlotNumber).Append('|')
+                   .Append(c.DeviceName).Append('|').Append(c.RemoteIp).Append('|')
+                   .Append(Math.Round(c.RttMs)).Append('|')
+                   .Append(c.MicEnabled ? '1' : '0').Append(c.IsSpeaking ? 'S' : '_').Append(';');
+            }
+            string newSig = sig.ToString();
+            if (string.Equals(newSig, lastClientsSig, StringComparison.Ordinal) && clientsList.Items.Count > 0)
+                return;
+            lastClientsSig = newSig;
 
             string prevId = null;
             int prevIdx = clientsList.SelectedIndex;
@@ -591,7 +704,7 @@ namespace MultiHeadphone
                     PhoneClientInfo c = list[i];
                     string name = !string.IsNullOrEmpty(c.DeviceName) ? c.DeviceName : "Phone";
                     string rttStr = c.RttMs > 0 ? ("RTT " + Math.Round(c.RttMs) + " ms") : "syncing...";
-                    clientsList.Items.Add("#" + (i + 1) + "  " + name + "  [" + c.RemoteIp + "]  \u2022  " + rttStr);
+                    clientsList.Items.Add("Phone " + c.SlotNumber + "  " + name + "  [" + c.RemoteIp + "]  " + rttStr);
                     if (prevId != null && string.Equals(c.Id, prevId, StringComparison.Ordinal))
                         restoreIdx = i;
                 }
