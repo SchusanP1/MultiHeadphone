@@ -217,6 +217,12 @@ namespace MultiHeadphone
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool CloseHandle(IntPtr hObject);
 
+        [DllImport("dnsapi.dll", EntryPoint = "DnsQuery_W", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        static extern int DnsQuery_W(string pszName, ushort wType, uint options, IntPtr pExtra, out IntPtr ppQueryResults, IntPtr pReserved);
+
+        [DllImport("dnsapi.dll", ExactSpelling = true)]
+        static extern void DnsRecordListFree(IntPtr pRecordList, int freeType);
+
         [StructLayout(LayoutKind.Sequential)]
         struct JOBOBJECT_BASIC_LIMIT_INFORMATION
         {
@@ -609,6 +615,41 @@ namespace MultiHeadphone
 
                 string pendingUrl = null;
                 bool verifyStarted = false;
+                object verifySync = new object();
+                Action<string> startVerifyAndPublish = delegate(string capturedUrl)
+                {
+                    lock (tunnelLock)
+                    {
+                        if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                            safeHttpsStatus = "Safe HTTPS: waiting for DNS...";
+                    }
+                    NotifySafeHttpsChanged();
+
+                    Thread dnsThread = new Thread(new ThreadStart(delegate
+                    {
+                        WaitForTunnelDnsReady(capturedUrl, delegate
+                        {
+                            return gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
+                        });
+                        bool changed = false;
+                        lock (tunnelLock)
+                        {
+                            bool alive = false;
+                            try { alive = (proc != null && !proc.HasExited); } catch { }
+                            if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && alive && string.IsNullOrEmpty(safeHttpsUrl))
+                            {
+                                safeHttpsUrl = capturedUrl;
+                                safeHttpsStatus = "Safe HTTPS Active";
+                                tunnelRetryCount = 0;
+                                changed = true;
+                            }
+                        }
+                        if (changed) NotifySafeHttpsChanged();
+                    }));
+                    dnsThread.IsBackground = true;
+                    dnsThread.Start();
+                };
+
                 while (true)
                 {
                     string line = proc.StandardError.ReadLine();
@@ -618,57 +659,49 @@ namespace MultiHeadphone
                     if (!string.IsNullOrEmpty(url))
                     {
                         pendingUrl = url;
-                        verifyStarted = false;
+                        lock (verifySync) verifyStarted = false;
                         lock (tunnelLock)
                         {
                             if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
                                 safeHttpsStatus = "Safe HTTPS: connecting...";
                         }
                         NotifySafeHttpsChanged();
-                    }
-                    if (!string.IsNullOrEmpty(pendingUrl) && !verifyStarted &&
-                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        verifyStarted = true;
-                        string capturedUrl = pendingUrl;
-                        lock (tunnelLock)
-                        {
-                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
-                                safeHttpsStatus = "Safe HTTPS: verifying DNS...";
-                        }
-                        NotifySafeHttpsChanged();
 
-                        Thread dnsThread = new Thread(new ThreadStart(delegate
+                        string fallbackUrl = pendingUrl;
+                        Thread fallbackStart = new Thread(new ThreadStart(delegate
                         {
-                            bool ready = WaitForTunnelDnsReady(capturedUrl, delegate
+                            for (int k = 0; k < 16; k++)
                             {
-                                return gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
-                            });
-                            bool changed = false;
-                            lock (tunnelLock)
+                                Thread.Sleep(250);
+                                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                            }
+                            bool doStart = false;
+                            lock (verifySync)
                             {
-                                if (gen == tunnelGen && serverRunning && SafeHttpsEnabled)
+                                if (!verifyStarted)
                                 {
-                                    if (ready)
-                                    {
-                                        safeHttpsUrl = capturedUrl;
-                                        safeHttpsStatus = "Safe HTTPS Active";
-                                        tunnelRetryCount = 0;
-                                        changed = true;
-                                    }
-                                    else
-                                    {
-                                        safeHttpsUrl = null;
-                                        KillTunnelProcessLocked();
-                                        safeHttpsStatus = "Local Wi-Fi mode (Cloudflare DNS unavailable)";
-                                        changed = true;
-                                    }
+                                    verifyStarted = true;
+                                    doStart = true;
                                 }
                             }
-                            if (changed) NotifySafeHttpsChanged();
+                            if (doStart) startVerifyAndPublish(fallbackUrl);
                         }));
-                        dnsThread.IsBackground = true;
-                        dnsThread.Start();
+                        fallbackStart.IsBackground = true;
+                        fallbackStart.Start();
+                    }
+                    if (!string.IsNullOrEmpty(pendingUrl) &&
+                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        bool doStartNow = false;
+                        lock (verifySync)
+                        {
+                            if (!verifyStarted)
+                            {
+                                verifyStarted = true;
+                                doStartNow = true;
+                            }
+                        }
+                        if (doStartNow) startVerifyAndPublish(pendingUrl);
                     }
                 }
                 try { proc.WaitForExit(1000); } catch { }
@@ -735,6 +768,32 @@ namespace MultiHeadphone
             }
         }
 
+        static bool TryResolveHostBypassCache(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            const uint DNS_QUERY_BYPASS_CACHE = 0x00000008u;
+            ushort[] types = new ushort[] { 1 /* DNS_TYPE_A */, 28 /* DNS_TYPE_AAAA */ };
+            for (int ti = 0; ti < types.Length; ti++)
+            {
+                IntPtr ptr = IntPtr.Zero;
+                try
+                {
+                    int rc = DnsQuery_W(host, types[ti], DNS_QUERY_BYPASS_CACHE, IntPtr.Zero, out ptr, IntPtr.Zero);
+                    if (rc == 0 && ptr != IntPtr.Zero)
+                        return true;
+                }
+                catch { }
+                finally
+                {
+                    if (ptr != IntPtr.Zero)
+                    {
+                        try { DnsRecordListFree(ptr, 1); } catch { }
+                    }
+                }
+            }
+            return false;
+        }
+
         static bool WaitForTunnelDnsReady(string httpsUrl, Func<bool> isCancelled)
         {
             try
@@ -742,27 +801,30 @@ namespace MultiHeadphone
                 if (string.IsNullOrEmpty(httpsUrl)) return false;
                 string host = new Uri(httpsUrl).Host;
                 if (string.IsNullOrEmpty(host)) return false;
-                for (int attempt = 0; attempt < 24; attempt++)
+
+                // Give Cloudflare DNS ~2.5s before first lookup so neither Windows dnscache nor router caches NXDOMAIN
+                for (int w0 = 0; w0 < 10; w0++)
                 {
                     if (isCancelled != null && isCancelled()) return false;
-                    try
+                    Thread.Sleep(250);
+                }
+
+                for (int attempt = 0; attempt < 12; attempt++)
+                {
+                    if (isCancelled != null && isCancelled()) return false;
+                    if (TryResolveHostBypassCache(host))
                     {
-                        IPAddress[] addrs = Dns.GetHostAddresses(host);
-                        if (addrs != null && addrs.Length > 0)
+                        for (int w = 0; w < 2; w++)
                         {
-                            for (int w = 0; w < 5; w++)
-                            {
-                                if (isCancelled != null && isCancelled()) return false;
-                                Thread.Sleep(300);
-                            }
-                            return true;
+                            if (isCancelled != null && isCancelled()) return false;
+                            Thread.Sleep(250);
                         }
+                        return true;
                     }
-                    catch { }
                     for (int s = 0; s < 2; s++)
                     {
                         if (isCancelled != null && isCancelled()) return false;
-                        Thread.Sleep(300);
+                        Thread.Sleep(250);
                     }
                 }
             }

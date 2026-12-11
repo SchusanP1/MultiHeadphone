@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace MultiHeadphone
@@ -331,6 +332,7 @@ namespace MultiHeadphone
         Thread micRelayThread;
         StereoRingBuffer micRing;
         readonly object micSync = new object();
+        volatile string activeMicDeviceName;
         public volatile float MicGain = 1.0f;
         public volatile bool MicEchoCancelEnabled = true;
         public volatile bool HasRemotePhoneClients = false;
@@ -343,6 +345,66 @@ namespace MultiHeadphone
         void RefreshCapturePhoneMicFlag()
         {
             IsPlayingPhoneMicOnCaptureDevice = phoneLocalOnCapDev || renderLoopOnCapDev;
+        }
+
+        static string NormalizeAudioHardwareKey(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            string work = name.Trim();
+            int openIdx = work.IndexOf('(');
+            int closeIdx = work.LastIndexOf(')');
+            if (openIdx >= 0 && closeIdx > openIdx + 1)
+                work = work.Substring(openIdx + 1, closeIdx - openIdx - 1);
+
+            work = work.ToLowerInvariant()
+                .Replace("(r)", "")
+                .Replace("(tm)", "")
+                .Replace("hands-free", " ")
+                .Replace("hands free", " ");
+
+            // Strip Windows duplicate adapter numeric prefix such as "2- " or "3- "
+            int p = 0;
+            while (p < work.Length && work[p] >= '0' && work[p] <= '9') p++;
+            if (p > 0 && p + 1 < work.Length && work[p] == '-' && work[p + 1] == ' ')
+                work = work.Substring(p + 2);
+
+            StringBuilder clean = new StringBuilder(work.Length);
+            for (int i = 0; i < work.Length; i++)
+            {
+                char ch = work[i];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+                    clean.Append(ch);
+                else
+                    clean.Append(' ');
+            }
+
+            string[] parts = clean.ToString().Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            StringBuilder outSb = new StringBuilder();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string tok = parts[i];
+                if (tok == "hands" || tok == "free" || tok == "handsfree" ||
+                    tok == "ag" || tok == "audio" || tok == "stereo" || tok == "avctp" ||
+                    tok == "headphone" || tok == "headphones" || tok == "headset" ||
+                    tok == "earphone" || tok == "earphones" || tok == "speaker" || tok == "speakers" ||
+                    tok == "microphone" || tok == "mic" || tok == "array" ||
+                    tok == "high" || tok == "definition" || tok == "device" ||
+                    tok == "output" || tok == "input")
+                    continue;
+                if (outSb.Length > 0) outSb.Append(' ');
+                outSb.Append(tok);
+            }
+            return outSb.ToString();
+        }
+
+        static bool IsSamePhysicalAudioDevice(string micName, string renderName)
+        {
+            string k1 = NormalizeAudioHardwareKey(micName);
+            string k2 = NormalizeAudioHardwareKey(renderName);
+            if (k1.Length < 4 || k2.Length < 4) return false;
+            return string.Equals(k1, k2, StringComparison.Ordinal) ||
+                   k1.IndexOf(k2, StringComparison.Ordinal) >= 0 ||
+                   k2.IndexOf(k1, StringComparison.Ordinal) >= 0;
         }
 
         static bool IsLikelyBuiltInSpeaker(OutputSlotConfig slot)
@@ -674,6 +736,7 @@ namespace MultiHeadphone
             lock (micSync)
             {
                 micRunning = false;
+                activeMicDeviceName = null;
                 micDuckFactor = 1.0f;
                 if (micRelayThread != null)
                 {
@@ -1431,6 +1494,7 @@ namespace MultiHeadphone
             {
                 en = AudioDevices.CreateEnumerator();
                 string targetId = !string.IsNullOrEmpty(deviceId) ? deviceId : AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
+                string resolvedId = targetId;
                 if (string.IsNullOrEmpty(targetId) || en.GetDevice(targetId, out dev) != 0 || dev == null)
                 {
                     if (!string.IsNullOrEmpty(deviceId))
@@ -1438,7 +1502,10 @@ namespace MultiHeadphone
                         string defCap = AudioDevices.GetDefaultDeviceId(EDataFlow.Capture);
                         if (!string.IsNullOrEmpty(defCap) && !string.Equals(defCap, targetId, StringComparison.OrdinalIgnoreCase))
                         {
-                            if (en.GetDevice(defCap, out dev) != 0) dev = null;
+                            if (en.GetDevice(defCap, out dev) == 0 && dev != null)
+                                resolvedId = defCap;
+                            else
+                                dev = null;
                         }
                     }
                     if (dev == null)
@@ -1448,6 +1515,20 @@ namespace MultiHeadphone
                         return;
                     }
                 }
+                try
+                {
+                    activeMicDeviceName = null;
+                    List<AudioDeviceInfo> caps = AudioDevices.ListDevices(EDataFlow.Capture);
+                    foreach (AudioDeviceInfo c in caps)
+                    {
+                        if (string.Equals(c.Id, resolvedId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            activeMicDeviceName = c.Name;
+                            break;
+                        }
+                    }
+                }
+                catch { }
 
                 Guid iidClient = AudioGuids.IID_IAudioClient;
                 object obj;
@@ -1704,6 +1785,7 @@ namespace MultiHeadphone
             finally
             {
                 micRunning = false;
+                activeMicDeviceName = null;
                 if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
                 if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
                 if (capture != null) { try { Marshal.FinalReleaseComObject(capture); } catch { } capture = null; }
@@ -1954,7 +2036,8 @@ namespace MultiHeadphone
                                     int needBytesMic = nm * wf.BlockAlign;
                                     if (outBytes.Length < needBytesMic) outBytes = new byte[needBytesMic];
                                     float sGain = Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain;
-                                    bool suppressLocalMic = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot);
+                                    bool sameAsActiveMic = IsSamePhysicalAudioDevice(activeMicDeviceName, slot.DeviceName);
+                                    bool suppressLocalMic = sameAsActiveMic || (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot));
                                     float localMicScale = suppressLocalMic ? 0.0f : 1.0f;
                                     float mg = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScale;
                                     int mOff = 0;
@@ -2206,7 +2289,8 @@ namespace MultiHeadphone
                                 micLocked = true;
                             }
                             micStepPlay = micRateRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.4))));
-                            bool suppressLocalMicPlay = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot);
+                            bool sameAsActiveMicPlay = IsSamePhysicalAudioDevice(activeMicDeviceName, slot.DeviceName);
+                            bool suppressLocalMicPlay = sameAsActiveMicPlay || (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot));
                             float localMicScalePlay = suppressLocalMicPlay ? 0.0f : 1.0f;
                             micGainPlay = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScalePlay;
                         }
