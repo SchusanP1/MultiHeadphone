@@ -15,6 +15,7 @@ namespace MultiHeadphone
     internal sealed class PhoneClientInfo
     {
         public string Id;
+        public string DeviceName;
         public string RemoteIp;
         public double RttMs;
         public DateTime ConnectedAt;
@@ -58,11 +59,13 @@ namespace MultiHeadphone
             public readonly Queue<byte[]> ControlQueue = new Queue<byte[]>(8);
             public readonly AutoResetEvent Wake = new AutoResetEvent(false);
             public volatile bool Alive = true;
+            public volatile string DeviceName;
             public double LastRttMs = 0;
 
-            public PhoneClient(string id, string ip, TcpClient tcp, NetworkStream stream)
+            public PhoneClient(string id, string deviceName, string ip, TcpClient tcp, NetworkStream stream)
             {
                 Id = id;
+                DeviceName = string.IsNullOrEmpty(deviceName) ? "Phone" : deviceName;
                 RemoteIp = ip;
                 ConnectedAt = DateTime.Now;
                 Tcp = tcp;
@@ -190,6 +193,7 @@ namespace MultiHeadphone
                 {
                     PhoneClientInfo info = new PhoneClientInfo();
                     info.Id = c.Id;
+                    info.DeviceName = c.DeviceName;
                     info.RemoteIp = c.RemoteIp;
                     info.RttMs = c.LastRttMs;
                     info.ConnectedAt = c.ConnectedAt;
@@ -197,6 +201,19 @@ namespace MultiHeadphone
                 }
             }
             return list;
+        }
+
+        public void TriggerClientResync(string clientId)
+        {
+            byte[] frame = WrapWsFrame(0x1, Encoding.UTF8.GetBytes("{\"t\":\"resync\"}"));
+            lock (clientsLock)
+            {
+                foreach (PhoneClient c in clients)
+                {
+                    if (string.IsNullOrEmpty(clientId) || string.Equals(c.Id, clientId, StringComparison.Ordinal))
+                        c.EnqueueControl(frame);
+                }
+            }
         }
 
         public void BroadcastConfigUpdate()
@@ -360,7 +377,8 @@ namespace MultiHeadphone
                     catch { }
 
                     int num = Interlocked.Increment(ref nextClientId);
-                    registered = new PhoneClient("P" + num, ip, tcp, stream);
+                    string uaName = ParseUserAgentDeviceName(ExtractHeader(reqText, "User-Agent"));
+                    registered = new PhoneClient("P" + num, uaName, ip, tcp, stream);
                     lock (clientsLock) clients.Add(registered);
                     NotifyClientsChanged();
                     BroadcastConfigUpdate();
@@ -477,7 +495,22 @@ namespace MultiHeadphone
                 if (opcode == 0x1 && len > 0)
                 {
                     string msg = Encoding.UTF8.GetString(payload);
-                    if (msg.IndexOf("\"ping\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (msg.IndexOf("\"hello\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        string customName = ExtractJsonString(msg, "\"name\":");
+                        if (!string.IsNullOrEmpty(customName))
+                        {
+                            c.DeviceName = customName;
+                            NotifyClientsChanged();
+                        }
+                    }
+                    else if (msg.IndexOf("\"synced\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        long rttNow = ExtractJsonLong(msg, "\"r\":");
+                        if (rttNow > 0 && rttNow < 2000) c.LastRttMs = rttNow;
+                        NotifyClientsChanged();
+                    }
+                    else if (msg.IndexOf("\"ping\"", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         long cid = ExtractJsonLong(msg, "\"c\":");
                         long prevRtt = ExtractJsonLong(msg, "\"r\":");
@@ -503,6 +536,8 @@ namespace MultiHeadphone
             bool locked = false;
             double readPos = 0.0;
             double avgDrift = 0.0;
+            bool micLocked = false;
+            double micReadPos = 0.0;
             int stepL = 0;
             int stepR = 0;
 
@@ -513,23 +548,28 @@ namespace MultiHeadphone
             {
                 AudioEngine eng = engine;
                 StereoRingBuffer rb = eng != null ? eng.ActiveRing : null;
+                StereoRingBuffer micRb = eng != null ? eng.ActiveMicRing : null;
                 bool sharing = eng != null && eng.IsSharing && rb != null;
+                bool micActive = eng != null && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
                 int cnt = ConnectedCount;
 
-                if (!sharing || cnt == 0)
+                if ((!sharing && !micActive) || cnt == 0)
                 {
                     locked = false;
                     avgDrift = 0.0;
+                    micLocked = false;
                     packetCount = 0;
                     pace.Restart();
                     Thread.Sleep(25);
                     continue;
                 }
 
-                if (rb.SecondsSinceLastWrite > 0.10)
+                bool musicActive = sharing && rb.SecondsSinceLastWrite <= 0.10 && rb.WritePosition >= (rb.SampleRate * 0.065 + PacketFrames);
+                if (!musicActive && !micActive)
                 {
                     locked = false;
                     avgDrift = 0.0;
+                    micLocked = false;
                     Thread.Sleep(15);
                     continue;
                 }
@@ -543,38 +583,79 @@ namespace MultiHeadphone
                 }
                 if (waitMs < -0.100)
                 {
-                    // Reset pacing if thread stalled
                     pace.Restart();
                     packetCount = 0;
                     locked = false;
+                    micLocked = false;
                 }
 
-                double rateRatio = (double)rb.SampleRate / SampleRate;
-                double baseDelayFrames = rb.SampleRate * 0.065;
-                double targetStartPos = rb.EstimatedWritePositionNow - baseDelayFrames - (PacketFrames * rateRatio);
-                double maxSafe = rb.WritePosition - (PacketFrames * rateRatio) - 32.0;
-                if (targetStartPos > maxSafe) targetStartPos = maxSafe;
-
-                if (!locked || Math.Abs(targetStartPos - readPos) > rb.SampleRate * 0.100)
+                if (musicActive)
                 {
-                    readPos = targetStartPos;
+                    double rateRatio = (double)rb.SampleRate / SampleRate;
+                    double baseDelayFrames = rb.SampleRate * 0.065;
+                    double targetStartPos = rb.EstimatedWritePositionNow - baseDelayFrames - (PacketFrames * rateRatio);
+                    double maxSafe = rb.WritePosition - (PacketFrames * rateRatio) - 32.0;
+                    if (targetStartPos > maxSafe) targetStartPos = maxSafe;
+
+                    if (!locked || Math.Abs(targetStartPos - readPos) > rb.SampleRate * 0.100)
+                    {
+                        readPos = targetStartPos;
+                        avgDrift = 0.0;
+                        locked = true;
+                    }
+
+                    double drift = targetStartPos - readPos;
+                    avgDrift = avgDrift * 0.90 + drift * 0.10;
+                    double step = rateRatio;
+                    if (Math.Abs(avgDrift) > 24.0)
+                    {
+                        double adj = Math.Max(-0.004, Math.Min(0.004, avgDrift / (rb.SampleRate * 0.6)));
+                        step = rateRatio * (1.0 + adj);
+                    }
+
+                    for (int i = 0; i < PacketFrames; i++)
+                    {
+                        rb.SampleInterpolated(readPos, out left[i], out right[i]);
+                        readPos += step;
+                    }
+                }
+                else
+                {
+                    locked = false;
                     avgDrift = 0.0;
-                    locked = true;
+                    Array.Clear(left, 0, PacketFrames);
+                    Array.Clear(right, 0, PacketFrames);
                 }
 
-                double drift = targetStartPos - readPos;
-                avgDrift = avgDrift * 0.90 + drift * 0.10;
-                double step = rateRatio;
-                if (Math.Abs(avgDrift) > 24.0)
+                if (micActive)
                 {
-                    double adj = Math.Max(-0.004, Math.Min(0.004, avgDrift / (rb.SampleRate * 0.6)));
-                    step = rateRatio * (1.0 + adj);
+                    double micRatio = (double)micRb.SampleRate / SampleRate;
+                    double micTarget = micRb.EstimatedWritePositionNow - micRb.SampleRate * 0.030 - (PacketFrames * micRatio);
+                    double micMax = micRb.WritePosition - (PacketFrames * micRatio) - 16.0;
+                    if (micTarget > micMax) micTarget = micMax;
+                    if (!micLocked || Math.Abs(micTarget - micReadPos) > micRb.SampleRate * 0.080)
+                    {
+                        micReadPos = micTarget;
+                        micLocked = true;
+                    }
+                    double micStep = micRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.5))));
+                    float mg = Math.Max(0f, Math.Min(1.5f, eng.MicGain));
+                    for (int i = 0; i < PacketFrames; i++)
+                    {
+                        float mL, mR;
+                        micRb.SampleInterpolated(micReadPos, out mL, out mR);
+                        micReadPos += micStep;
+                        float sL = left[i] + mL * mg;
+                        float sR = right[i] + mR * mg;
+                        if (sL > 1f) sL = 1f; else if (sL < -1f) sL = -1f;
+                        if (sR > 1f) sR = 1f; else if (sR < -1f) sR = -1f;
+                        left[i] = sL;
+                        right[i] = sR;
+                    }
                 }
-
-                for (int i = 0; i < PacketFrames; i++)
+                else
                 {
-                    rb.SampleInterpolated(readPos, out left[i], out right[i]);
-                    readPos += step;
+                    micLocked = false;
                 }
 
                 double playAtMs = GetServerTimeMs() + TargetBufferMs + SyncOffsetMs;
@@ -773,6 +854,50 @@ namespace MultiHeadphone
             return neg ? -val : val;
         }
 
+        static string ExtractJsonString(string json, string key)
+        {
+            int idx = json.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            idx += key.Length;
+            while (idx < json.Length && json[idx] == ' ') idx++;
+            if (idx >= json.Length || json[idx] != '"') return null;
+            idx++;
+            StringBuilder sb = new StringBuilder();
+            while (idx < json.Length && sb.Length < 32)
+            {
+                char ch = json[idx++];
+                if (ch == '\\' && idx < json.Length)
+                {
+                    char esc = json[idx++];
+                    if (esc == '"' || esc == '\\' || esc == '/') sb.Append(esc);
+                    continue;
+                }
+                if (ch == '"') break;
+                if (ch >= 32) sb.Append(ch);
+            }
+            string res = sb.ToString().Trim();
+            return res.Length > 0 ? res : null;
+        }
+
+        public static string ParseUserAgentDeviceName(string ua)
+        {
+            if (string.IsNullOrEmpty(ua)) return "Phone";
+            if (ua.IndexOf("iPhone", StringComparison.OrdinalIgnoreCase) >= 0) return "iPhone";
+            if (ua.IndexOf("iPad", StringComparison.OrdinalIgnoreCase) >= 0) return "iPad";
+            if (ua.IndexOf("Pixel", StringComparison.OrdinalIgnoreCase) >= 0) return "Google Pixel";
+            if (ua.IndexOf("Samsung", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                ua.IndexOf("SM-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                ua.IndexOf("Galaxy", StringComparison.OrdinalIgnoreCase) >= 0) return "Samsung Galaxy";
+            if (ua.IndexOf("OnePlus", StringComparison.OrdinalIgnoreCase) >= 0) return "OnePlus";
+            if (ua.IndexOf("Xiaomi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                ua.IndexOf("Redmi", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                ua.IndexOf("POCO", StringComparison.OrdinalIgnoreCase) >= 0) return "Xiaomi";
+            if (ua.IndexOf("Android", StringComparison.OrdinalIgnoreCase) >= 0) return "Android Phone";
+            if (ua.IndexOf("Macintosh", StringComparison.OrdinalIgnoreCase) >= 0) return "Mac";
+            if (ua.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0) return "Windows PC";
+            return "Phone";
+        }
+
         void NotifyClientsChanged()
         {
             Action handler = ClientsChanged;
@@ -796,15 +921,17 @@ namespace MultiHeadphone
 body{margin:0;background:#101726;color:#ecf2ff;display:flex;justify-content:center;padding:18px}
 .card{width:100%;max-width:420px;background:#192338;border:1px solid #2b3a59;border-radius:14px;padding:20px;box-shadow:0 12px 30px rgba(0,0,0,.4)}
 h1{margin:0 0 6px;font-size:21px}
-.sub{color:#94a3b8;font-size:13px;margin:0 0 16px}
-.pill{display:inline-block;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;background:#22304c;color:#93c5fd;margin-bottom:14px}
+.sub{color:#94a3b8;font-size:13px;margin:0 0 14px}
+.pill{display:inline-block;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;background:#22304c;color:#93c5fd;margin-bottom:12px}
 .pill.ok{background:#123828;color:#4ade80}
-.btn{width:100%;padding:15px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;background:#0078d4;color:#fff;margin-bottom:16px}
+.btn{width:100%;padding:14px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;background:#0078d4;color:#fff;margin-bottom:10px;-webkit-tap-highlight-color:transparent}
 .btn.stop{background:#b83030}
+.btn.sec{background:#22304c;color:#93c5fd;border:1px solid #354b75;padding:11px;font-size:14px;margin-bottom:14px}
+.btn:disabled{opacity:.45}
 .row{margin-bottom:14px}
 label{display:flex;justify-content:space-between;font-size:13px;color:#cbd5e1;margin-bottom:6px}
-input[type=range],select{width:100%;accent-color:#38bdf8}
-select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8px;padding:9px 10px;font-size:14px}
+input[type=range],select,input[type=text]{width:100%;accent-color:#38bdf8}
+select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8px;padding:9px 10px;font-size:14px}
 .ch{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
 .ch button{padding:8px 0;border:1px solid #334155;border-radius:7px;background:#101726;color:#cbd5e1;font-weight:600;cursor:pointer}
 .ch button.on{background:#0078d4;border-color:#0078d4;color:#fff}
@@ -814,9 +941,16 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
 <body>
 <div class='card'>
   <h1>MultiHeadphone</h1>
-  <p class='sub'>Live Wi-Fi Speaker &bull; Auto-Synced</p>
+  <p class='sub'>Live Wi-Fi Speaker &bull; iPhone &amp; Android Ready</p>
   <div id='badge' class='pill'>Ready to connect</div>
+
+  <div class='row'>
+    <label><span>Device Name</span></label>
+    <input id='devName' type='text' maxlength='28' placeholder='e.g. Sujan iPhone'>
+  </div>
+
   <button id='go' class='btn'>Tap to Listen &amp; Auto-Sync</button>
+  <button id='syncBtn' class='btn sec' disabled>Sync Device</button>
 
   <div class='row'>
     <label><span>Volume</span><span id='volV'>100%</span></label>
@@ -855,25 +989,53 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
 </div>
 <script>
 (function(){
-  const IDX_T=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
-  const STEP_T=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
-  let ws=null, ctx=null, gainNode=null, b1=null, b2=null, b3=null, b4=null, eqPre=null;
-  let running=false, clockOff=0, synced=false, bestRtt=9999, nextPlay=0, started=false;
-  let chMode=0, eqCustom=false, localOff=0, lastRtt=0, pingId=1, pings={}, pingSamples=[];
-  let pingTimer=null, wakeLock=null;
+  var IDX_T=[-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+  var STEP_T=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+  var ws=null, ctx=null, gainNode=null, b1=null, b2=null, b3=null, b4=null, eqPre=null, iosKeepAlive=null;
+  var running=false, clockOff=0, synced=false, bestRtt=9999, nextPlay=0, started=false;
+  var chMode=0, eqCustom=false, localOff=0, lastRtt=0, pingId=1, pings={}, pingSamples=[];
+  var pingTimer=null, wakeLock=null, activeSources=[];
 
-  const badge=document.getElementById('badge'), go=document.getElementById('go'), stats=document.getElementById('stats');
-  const vol=document.getElementById('vol'), volV=document.getElementById('volV');
-  const eq=document.getElementById('eq'), off=document.getElementById('off'), offV=document.getElementById('offV');
+  var badge=document.getElementById('badge'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), stats=document.getElementById('stats');
+  var devName=document.getElementById('devName');
+  var vol=document.getElementById('vol'), volV=document.getElementById('volV');
+  var eq=document.getElementById('eq'), off=document.getElementById('off'), offV=document.getElementById('offV');
 
-  vol.oninput=()=>{ volV.textContent=vol.value+'%'; if(gainNode) gainNode.gain.value=(vol.value/100); };
-  off.oninput=()=>{ localOff=parseInt(off.value,10)||0; offV.textContent=localOff+' ms'; };
-  eq.onchange=()=>{ eqCustom=true; applyEq(parseInt(eq.value,10)||0); };
-  document.querySelectorAll('.ch button').forEach(b=>b.onclick=()=>{
-    document.querySelectorAll('.ch button').forEach(x=>x.classList.remove('on'));
-    b.classList.add('on');
-    chMode=parseInt(b.dataset.c,10)||0;
-  });
+  function guessDeviceName(){
+    var ua=navigator.userAgent||'';
+    if(/iPhone/i.test(ua)) return 'iPhone';
+    if(/iPad/i.test(ua)) return 'iPad';
+    if(/Pixel/i.test(ua)) return 'Google Pixel';
+    if(/Samsung|SM-|Galaxy/i.test(ua)) return 'Samsung Galaxy';
+    if(/Android/i.test(ua)) return 'Android Phone';
+    return 'Phone';
+  }
+  try{
+    var savedName=localStorage.getItem('mh_name');
+    devName.value=(savedName && savedName.trim()) ? savedName : guessDeviceName();
+  }catch(e){ devName.value=guessDeviceName(); }
+
+  function sendHello(){
+    if(!ws || ws.readyState!==1) return;
+    var nm=(devName.value||'').trim() || guessDeviceName();
+    try{ localStorage.setItem('mh_name', nm); }catch(e){}
+    ws.send(JSON.stringify({t:'hello', name:nm}));
+  }
+  devName.onchange=sendHello;
+
+  vol.oninput=function(){ volV.textContent=vol.value+'%'; if(gainNode) gainNode.gain.value=(vol.value/100); };
+  off.oninput=function(){ localOff=parseInt(off.value,10)||0; offV.textContent=localOff+' ms'; };
+  eq.onchange=function(){ eqCustom=true; applyEq(parseInt(eq.value,10)||0); };
+  var chBtns=document.querySelectorAll('.ch button');
+  for(var ci=0;ci<chBtns.length;ci++){
+    (function(b){
+      b.onclick=function(){
+        for(var j=0;j<chBtns.length;j++) chBtns[j].classList.remove('on');
+        b.classList.add('on');
+        chMode=parseInt(b.getAttribute('data-c'),10)||0;
+      };
+    })(chBtns[ci]);
+  }
 
   function setBiquad(node, type, f, q, g){
     node.type=type; node.frequency.value=f; node.Q.value=q; node.gain.value=g;
@@ -882,7 +1044,7 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
     if(!b1) return;
     setBiquad(b1,'peaking',100,1,0); setBiquad(b2,'peaking',500,1,0);
     setBiquad(b3,'peaking',2000,1,0); setBiquad(b4,'peaking',8000,1,0);
-    let pg=1.0;
+    var pg=1.0;
     if(mode===1){ setBiquad(b1,'highpass',35,0.707,0); setBiquad(b2,'lowshelf',130,0.707,6.0); setBiquad(b3,'peaking',260,1.0,-2.5); setBiquad(b4,'highshelf',4500,0.707,-0.5); pg=0.72; }
     else if(mode===2){ setBiquad(b1,'lowshelf',140,0.707,-2.0); setBiquad(b2,'peaking',3000,0.75,2.0); setBiquad(b3,'highshelf',8500,0.707,2.8); setBiquad(b4,'peaking',12000,0.9,1.2); pg=0.74; }
     else if(mode===3){ setBiquad(b1,'lowshelf',120,0.707,-2.5); setBiquad(b2,'peaking',250,1.0,-1.5); setBiquad(b3,'peaking',2200,0.75,3.0); setBiquad(b4,'highshelf',7500,0.707,1.5); pg=0.72; }
@@ -893,21 +1055,21 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
   }
 
   function decodePacket(ab){
-    const dv=new DataView(ab);
+    var dv=new DataView(ab);
     if(dv.getUint8(0)!==1) return null;
-    const frames=dv.getUint16(2,true);
-    const playAtMs=dv.getFloat64(4,true);
-    let predL=dv.getInt16(12,true), idxL=Math.min(88,Math.max(0,dv.getUint8(14)));
-    let predR=dv.getInt16(16,true), idxR=Math.min(88,Math.max(0,dv.getUint8(18)));
-    const L=new Float32Array(frames), R=new Float32Array(frames);
+    var frames=dv.getUint16(2,true);
+    var playAtMs=dv.getFloat64(4,true);
+    var predL=dv.getInt16(12,true), idxL=Math.min(88,Math.max(0,dv.getUint8(14)));
+    var predR=dv.getInt16(16,true), idxR=Math.min(88,Math.max(0,dv.getUint8(18)));
+    var L=new Float32Array(frames), R=new Float32Array(frames);
     L[0]=predL/32768; R[0]=predR/32768;
-    for(let i=1;i<frames;i++){
-      const byte=dv.getUint8(20+i-1);
-      for(let ch=0;ch<2;ch++){
-        const nib=(ch===0)?(byte&0x0F):((byte>>4)&0x0F);
-        let idx=(ch===0)?idxL:idxR, pred=(ch===0)?predL:predR;
-        const step=STEP_T[idx];
-        let vp=step>>3;
+    for(var i=1;i<frames;i++){
+      var byte=dv.getUint8(20+i-1);
+      for(var ch=0;ch<2;ch++){
+        var nib=(ch===0)?(byte&0x0F):((byte>>4)&0x0F);
+        var idx=(ch===0)?idxL:idxR, pred=(ch===0)?predL:predR;
+        var step=STEP_T[idx];
+        var vp=step>>3;
         if(nib&4) vp+=step;
         if(nib&2) vp+=step>>1;
         if(nib&1) vp+=step>>2;
@@ -919,53 +1081,101 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
         else { predR=pred; idxR=idx; R[i]=pred/32768; }
       }
     }
-    return {frames, playAtMs, L, R};
+    return {frames:frames, playAtMs:playAtMs, L:L, R:R};
   }
 
   function sendPing(){
     if(!ws || ws.readyState!==1) return;
-    const id=pingId++;
+    var id=pingId++;
     pings[id]=performance.now();
     ws.send(JSON.stringify({t:'ping',c:id,r:Math.round(lastRtt)}));
   }
 
+  function triggerResync(){
+    if(!running) return;
+    if(ctx && ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
+    if(iosKeepAlive){ try{ iosKeepAlive.play(); }catch(e){} }
+    for(var i=0;i<activeSources.length;i++){
+      try{ activeSources[i].stop(); }catch(e){}
+    }
+    activeSources=[];
+    synced=false; started=false; bestRtt=9999; pingSamples=[];
+    badge.textContent='Syncing device...'; badge.classList.remove('ok');
+    for(var k=0;k<10;k++) setTimeout(sendPing, k*25);
+  }
+  syncBtn.onclick=triggerResync;
+
+  function unlockIosAudio(){
+    try{
+      if(navigator.audioSession){ navigator.audioSession.type='playback'; }
+    }catch(e){}
+    try{
+      if(!iosKeepAlive){
+        iosKeepAlive=document.createElement('audio');
+        iosKeepAlive.setAttribute('playsinline','');
+        iosKeepAlive.setAttribute('webkit-playsinline','');
+        iosKeepAlive.loop=true;
+        iosKeepAlive.volume=0.01;
+        iosKeepAlive.src='data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+      }
+      var p=iosKeepAlive.play();
+      if(p && p.catch) p.catch(function(){});
+    }catch(e){}
+  }
+
   function start(){
     if(running){ stop(); return; }
-    running=true; started=false; synced=false; bestRtt=9999; pingSamples=[];
+    running=true; started=false; synced=false; bestRtt=9999; pingSamples=[]; activeSources=[];
     go.textContent='Disconnect'; go.classList.add('stop');
+    syncBtn.disabled=false;
     badge.textContent='Connecting & syncing...'; badge.classList.remove('ok');
 
-    const AC=window.AudioContext||window.webkitAudioContext;
-    ctx=new AC({sampleRate:48000, latencyHint:'interactive'});
-    if(ctx.state==='suspended') ctx.resume();
+    unlockIosAudio();
+
+    var AC=window.AudioContext||window.webkitAudioContext;
+    try{ ctx=new AC({sampleRate:48000, latencyHint:'interactive'}); }
+    catch(e){ try{ ctx=new AC({sampleRate:48000}); }catch(e2){ ctx=new AC(); } }
+
+    try{
+      var u=ctx.createBuffer(1, 1, 22050);
+      var us=ctx.createBufferSource();
+      us.buffer=u;
+      us.connect(ctx.destination);
+      us.start(0);
+    }catch(e){}
+    if(ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
+
     b1=ctx.createBiquadFilter(); b2=ctx.createBiquadFilter(); b3=ctx.createBiquadFilter(); b4=ctx.createBiquadFilter();
     eqPre=ctx.createGain(); gainNode=ctx.createGain();
     gainNode.gain.value=vol.value/100;
     b1.connect(b2); b2.connect(b3); b3.connect(b4); b4.connect(eqPre); eqPre.connect(gainNode); gainNode.connect(ctx.destination);
     applyEq(parseInt(eq.value,10)||0);
 
-    if(navigator.wakeLock) navigator.wakeLock.request('screen').then(w=>wakeLock=w).catch(()=>{});
+    if(navigator.wakeLock){ try{ navigator.wakeLock.request('screen').then(function(w){wakeLock=w;}).catch(function(){}); }catch(e){} }
 
-    const proto=(location.protocol==='https:')?'wss://':'ws://';
+    var proto=(location.protocol==='https:')?'wss://':'ws://';
     ws=new WebSocket(proto+location.host+'/ws');
     ws.binaryType='arraybuffer';
-    ws.onopen=()=>{
-      for(let i=0;i<6;i++) setTimeout(sendPing, i*40);
+    ws.onopen=function(){
+      sendHello();
+      for(var i=0;i<6;i++) setTimeout(sendPing, i*35);
       pingTimer=setInterval(sendPing, 6000);
     };
-    ws.onmessage=(ev)=>{
+    ws.onmessage=function(ev){
+      if(ctx && ctx.state!=='running'){ try{ ctx.resume(); }catch(e){} }
       if(typeof ev.data==='string'){
-        const d=JSON.parse(ev.data);
+        var d=JSON.parse(ev.data);
         if(!eqCustom && typeof d.eq==='number'){ eq.value=String(d.eq); applyEq(d.eq); }
+        if(d.t==='resync'){ triggerResync(); return; }
         if(d.t==='pong'){
-          const t1=performance.now(), t0=pings[d.c]; delete pings[d.c];
+          var t1=performance.now(), t0=pings[d.c]; delete pings[d.c];
           if(t0!==undefined){
-            const rtt=t1-t0; lastRtt=rtt;
-            const est=d.s-(t0+rtt*0.5);
-            pingSamples.push({rtt, est});
+            var rtt=t1-t0; lastRtt=rtt;
+            var est=d.s-(t0+rtt*0.5);
+            pingSamples.push({rtt:rtt, est:est});
             if(pingSamples.length>5) pingSamples.shift();
-            let best=pingSamples[0];
-            for(const p of pingSamples) if(p.rtt<best.rtt) best=p;
+            var best=pingSamples[0];
+            for(var pi=0;pi<pingSamples.length;pi++) if(pingSamples[pi].rtt<best.rtt) best=pingSamples[pi];
             if(!synced || rtt<bestRtt*1.25){
               clockOff=synced?(clockOff*0.8+best.est*0.2):best.est;
               bestRtt=Math.min(bestRtt, best.rtt);
@@ -973,54 +1183,70 @@ select{background:#101726;color:#ecf2ff;border:1px solid #334155;border-radius:8
             }
             badge.textContent='Synced \u2022 '+(d.cnt||1)+' phone(s) online';
             badge.classList.add('ok');
-            stats.textContent='Wi-Fi RTT: '+rtt.toFixed(1)+' ms | Buffer: '+d.buf+' ms';
+            var stName=(ctx ? ctx.state : 'off');
+            stats.textContent='RTT: '+rtt.toFixed(1)+' ms | Buf: '+d.buf+' ms | Audio: '+stName;
           }
         }
         return;
       }
       if(!synced || !ctx) return;
-      const pkt=decodePacket(ev.data);
+      var pkt=decodePacket(ev.data);
       if(!pkt) return;
-      const serverNow=performance.now()+clockOff;
-      const deltaMs=(pkt.playAtMs - serverNow) + localOff;
-      const targetStart=ctx.currentTime + deltaMs/1000.0;
-      if(targetStart < ctx.currentTime - 0.05) return; // drop late frame
+      var serverNow=performance.now()+clockOff;
+      var deltaMs=(pkt.playAtMs - serverNow) + localOff;
+      var targetStart=ctx.currentTime + deltaMs/1000.0;
+      if(targetStart < ctx.currentTime - 0.05) return;
 
-      const buf=ctx.createBuffer(2, pkt.frames, 48000);
-      const c0=buf.getChannelData(0), c1=buf.getChannelData(1);
+      var buf=ctx.createBuffer(2, pkt.frames, 48000);
+      var c0=buf.getChannelData(0), c1=buf.getChannelData(1);
       if(chMode===0){ c0.set(pkt.L); c1.set(pkt.R); }
-      else if(chMode===1){ for(let i=0;i<pkt.frames;i++){ const m=(pkt.L[i]+pkt.R[i])*0.5; c0[i]=m; c1[i]=m; } }
+      else if(chMode===1){ for(var i=0;i<pkt.frames;i++){ var m=(pkt.L[i]+pkt.R[i])*0.5; c0[i]=m; c1[i]=m; } }
       else if(chMode===2){ c0.set(pkt.L); c1.set(pkt.L); }
       else { c0.set(pkt.R); c1.set(pkt.R); }
 
-      const src=ctx.createBufferSource();
+      var src=ctx.createBufferSource();
       src.buffer=buf;
-      let rate=1.0;
+      var rate=1.0;
       if(!started || Math.abs(nextPlay - targetStart) > 0.045){
         nextPlay=Math.max(ctx.currentTime + 0.015, targetStart);
         started=true;
       } else {
-        const err=targetStart - nextPlay;
+        var err=targetStart - nextPlay;
         rate=Math.max(0.996, Math.min(1.004, 1.0 - err*0.25));
       }
       src.playbackRate.value=rate;
       src.connect(b1);
+      activeSources.push(src);
+      src.onended=function(){
+        var idx=activeSources.indexOf(src);
+        if(idx>=0) activeSources.splice(idx,1);
+      };
       src.start(nextPlay);
       nextPlay += (pkt.frames / 48000.0) / rate;
     };
-    ws.onclose=()=>{ if(running) stop(); };
+    ws.onclose=function(){ if(running) stop(); };
   }
 
   function stop(){
     running=false;
     if(pingTimer){ clearInterval(pingTimer); pingTimer=null; }
-    if(ws){ try{ws.close();}catch{} ws=null; }
-    if(ctx){ try{ctx.close();}catch{} ctx=null; }
-    if(wakeLock){ try{wakeLock.release();}catch{} wakeLock=null; }
+    if(ws){ try{ws.close();}catch(e){} ws=null; }
+    if(ctx){ try{ctx.close();}catch(e){} ctx=null; }
+    if(iosKeepAlive){ try{iosKeepAlive.pause();}catch(e){} }
+    if(wakeLock){ try{wakeLock.release();}catch(e){} wakeLock=null; }
+    activeSources=[];
+    syncBtn.disabled=true;
     go.textContent='Tap to Listen & Auto-Sync'; go.classList.remove('stop');
     badge.textContent='Disconnected'; badge.classList.remove('ok');
     stats.textContent='Tap above to reconnect';
   }
+
+  document.addEventListener('visibilitychange', function(){
+    if(running && !document.hidden && ctx && ctx.state!=='running'){
+      try{ ctx.resume(); }catch(e){}
+      if(iosKeepAlive){ try{ iosKeepAlive.play(); }catch(e){} }
+    }
+  });
   go.onclick=start;
 })();
 </script>

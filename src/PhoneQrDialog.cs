@@ -17,6 +17,9 @@ namespace MultiHeadphone
         ActionButton copyBtn;
         Label countLbl;
         ListBox clientsList;
+        ActionButton syncOneBtn;
+        ActionButton syncAllBtn;
+        List<PhoneClientInfo> displayedClients = new List<PhoneClientInfo>();
         ComboBox eqCombo;
         ComboBox bufCombo;
         DarkSlider offsetSlider;
@@ -46,7 +49,7 @@ namespace MultiHeadphone
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(440, 628);
+            ClientSize = new Size(440, 666);
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
 
@@ -136,20 +139,65 @@ namespace MultiHeadphone
             clientsList.Font = Theme.Font(8.75f, FontStyle.Regular);
             clientsList.Bounds = new Rectangle(pad, 364, innerW, 74);
 
+            int halfBtn = (innerW - 8) / 2;
+            syncOneBtn = new ActionButton();
+            syncOneBtn.Text = "Sync Selected";
+            syncOneBtn.FillColor = Theme.InputBg;
+            syncOneBtn.HoverColor = Theme.InputHover;
+            syncOneBtn.TextColor = Theme.Accent;
+            syncOneBtn.BorderColor = Theme.CardBorder;
+            syncOneBtn.Radius = 2;
+            syncOneBtn.FontSize = 8.75f;
+            syncOneBtn.TextStyle = FontStyle.Bold;
+            syncOneBtn.Bounds = new Rectangle(pad, 444, halfBtn, 28);
+            syncOneBtn.Click += delegate
+            {
+                int idx = clientsList.SelectedIndex;
+                if (idx >= 0 && idx < displayedClients.Count)
+                {
+                    PhoneClientInfo chosen = displayedClients[idx];
+                    server.TriggerClientResync(chosen.Id);
+                    noteLbl.ForeColor = Theme.Good;
+                    noteLbl.Text = "Syncing " + (chosen.DeviceName ?? chosen.RemoteIp) + "...";
+                }
+                else
+                {
+                    noteLbl.ForeColor = Theme.Warn;
+                    noteLbl.Text = "Select a connected phone from the list first (or click Sync All Phones).";
+                }
+            };
+
+            syncAllBtn = new ActionButton();
+            syncAllBtn.Text = "Sync All Phones";
+            syncAllBtn.FillColor = Theme.InputBg;
+            syncAllBtn.HoverColor = Theme.InputHover;
+            syncAllBtn.TextColor = Theme.Good;
+            syncAllBtn.BorderColor = Theme.CardBorder;
+            syncAllBtn.Radius = 2;
+            syncAllBtn.FontSize = 8.75f;
+            syncAllBtn.TextStyle = FontStyle.Bold;
+            syncAllBtn.Bounds = new Rectangle(pad + halfBtn + 8, 444, innerW - halfBtn - 8, 28);
+            syncAllBtn.Click += delegate
+            {
+                server.TriggerClientResync(null);
+                noteLbl.ForeColor = Theme.Good;
+                noteLbl.Text = "Syncing all connected phones (" + displayedClients.Count + ")...";
+            };
+
             // Default Phone EQ
             Label eqLbl = new Label();
             eqLbl.Text = "Default Phone EQ";
             eqLbl.ForeColor = Theme.Muted;
             eqLbl.BackColor = Theme.Bg;
             eqLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            eqLbl.Bounds = new Rectangle(pad, 452, 126, 22);
+            eqLbl.Bounds = new Rectangle(pad, 488, 126, 22);
 
             eqCombo = new ComboBox();
             eqCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             eqCombo.BackColor = Theme.WindowBg;
             eqCombo.ForeColor = Theme.Text;
             eqCombo.Font = Theme.Font(9.0f, FontStyle.Regular);
-            eqCombo.Bounds = new Rectangle(pad + 132, 448, innerW - 132, 28);
+            eqCombo.Bounds = new Rectangle(pad + 132, 484, innerW - 132, 28);
             eqCombo.Items.AddRange(new object[]
             {
                 "Normal",
@@ -167,14 +215,14 @@ namespace MultiHeadphone
             bufLbl.ForeColor = Theme.Muted;
             bufLbl.BackColor = Theme.Bg;
             bufLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            bufLbl.Bounds = new Rectangle(pad, 488, 126, 22);
+            bufLbl.Bounds = new Rectangle(pad, 524, 126, 22);
 
             bufCombo = new ComboBox();
             bufCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             bufCombo.BackColor = Theme.WindowBg;
             bufCombo.ForeColor = Theme.Text;
             bufCombo.Font = Theme.Font(9.0f, FontStyle.Regular);
-            bufCombo.Bounds = new Rectangle(pad + 132, 484, innerW - 132, 28);
+            bufCombo.Bounds = new Rectangle(pad + 132, 520, innerW - 132, 28);
             bufCombo.Items.AddRange(new object[]
             {
                 "120 ms (Fast LAN)",
@@ -188,19 +236,19 @@ namespace MultiHeadphone
             offLbl.ForeColor = Theme.Muted;
             offLbl.BackColor = Theme.Bg;
             offLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            offLbl.Bounds = new Rectangle(pad, 524, 126, 22);
+            offLbl.Bounds = new Rectangle(pad, 560, 126, 22);
 
             offsetValLbl = new Label();
             offsetValLbl.TextAlign = ContentAlignment.MiddleRight;
             offsetValLbl.ForeColor = Theme.Text;
             offsetValLbl.BackColor = Theme.Bg;
             offsetValLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-            offsetValLbl.Bounds = new Rectangle(pad + innerW - 64, 522, 64, 22);
+            offsetValLbl.Bounds = new Rectangle(pad + innerW - 64, 558, 64, 22);
 
             offsetSlider = new DarkSlider();
             offsetSlider.Minimum = -200;
             offsetSlider.Maximum = 200;
-            offsetSlider.Bounds = new Rectangle(pad + 132, 522, innerW - 200, 22);
+            offsetSlider.Bounds = new Rectangle(pad + 132, 558, innerW - 200, 22);
 
             suppressEvents = true;
             int eqIdx = Math.Max(0, Math.Min(eqCombo.Items.Count - 1, server.DefaultToneMode));
@@ -252,7 +300,7 @@ namespace MultiHeadphone
             firewallBtn.BorderColor = Theme.CardBorder;
             firewallBtn.Radius = 2;
             firewallBtn.FontSize = 8.75f;
-            firewallBtn.Bounds = new Rectangle(pad, 558, 168, 28);
+            firewallBtn.Bounds = new Rectangle(pad, 594, 168, 28);
             firewallBtn.Click += delegate
             {
                 string err;
@@ -274,12 +322,12 @@ namespace MultiHeadphone
             noteLbl.BackColor = Theme.Bg;
             noteLbl.Font = Theme.Font(8.25f, FontStyle.Regular);
             noteLbl.Text = "Same QR works for 20+ phones. Auto-syncs in <250ms on connect.";
-            noteLbl.Bounds = new Rectangle(pad, 592, innerW, 24);
+            noteLbl.Bounds = new Rectangle(pad, 630, innerW, 24);
 
             Controls.AddRange(new Control[]
             {
                 hdr, adapterCombo, qrCard, urlLbl, copyBtn,
-                countLbl, clientsList,
+                countLbl, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
                 offLbl, offsetSlider, offsetValLbl,
@@ -326,8 +374,15 @@ namespace MultiHeadphone
             List<PhoneClientInfo> list = server.GetConnectedClients();
             countLbl.Text = "Connected: " + list.Count + " / " + PhoneStreamServer.MaxClients + " phones  \u2022  Port " + server.Port;
 
+            string prevId = null;
+            int prevIdx = clientsList.SelectedIndex;
+            if (prevIdx >= 0 && prevIdx < displayedClients.Count)
+                prevId = displayedClients[prevIdx].Id;
+
+            displayedClients = list;
             clientsList.BeginUpdate();
             clientsList.Items.Clear();
+            int restoreIdx = -1;
             if (list.Count == 0)
             {
                 clientsList.Items.Add("No phones connected yet - scan the QR code above with any phone camera.");
@@ -337,10 +392,14 @@ namespace MultiHeadphone
                 for (int i = 0; i < list.Count; i++)
                 {
                     PhoneClientInfo c = list[i];
+                    string name = !string.IsNullOrEmpty(c.DeviceName) ? c.DeviceName : "Phone";
                     string rttStr = c.RttMs > 0 ? ("RTT " + Math.Round(c.RttMs) + " ms") : "syncing...";
-                    clientsList.Items.Add("#" + (i + 1) + "  " + c.RemoteIp + "  (" + rttStr + ")");
+                    clientsList.Items.Add("#" + (i + 1) + "  " + name + "  [" + c.RemoteIp + "]  \u2022  " + rttStr);
+                    if (prevId != null && string.Equals(c.Id, prevId, StringComparison.Ordinal))
+                        restoreIdx = i;
                 }
             }
+            if (restoreIdx >= 0) clientsList.SelectedIndex = restoreIdx;
             clientsList.EndUpdate();
         }
 

@@ -43,6 +43,11 @@ namespace MultiHeadphone
         ComboBox mixerCombo;
         CheckBox boostChk;
 
+        ActionButton micToggleBtn;
+        ComboBox micCombo;
+        DarkSlider micVolSlider;
+        Label micVolVal;
+
         Panel dropdownsPanel;
         ActionButton addDeviceBtn;
         CheckBox linkVolumesChk;
@@ -402,12 +407,56 @@ namespace MultiHeadphone
                 if (!suppressEvents) SaveSettings();
             };
 
+            // LIVE MIC RELAY row right above OUTPUT DEVICES
+            micToggleBtn = new ActionButton();
+            micToggleBtn.Text = "Mic: OFF";
+            micToggleBtn.FillColor = Theme.InputBg;
+            micToggleBtn.HoverColor = Theme.InputHover;
+            micToggleBtn.TextColor = Theme.Text;
+            micToggleBtn.BorderColor = Theme.CardBorder;
+            micToggleBtn.Radius = 2;
+            micToggleBtn.FontSize = 8.75f;
+            micToggleBtn.TextStyle = FontStyle.Bold;
+            micToggleBtn.Bounds = new Rectangle(Pad, 110, 96, 28);
+            micToggleBtn.Click += delegate { ToggleMicRelay(); };
+
+            micCombo = MakeDarkCombo(Pad + 102, 110, InnerW - 220);
+            micCombo.SelectedIndexChanged += delegate
+            {
+                if (suppressEvents) return;
+                if (engine.IsMicRelaying)
+                {
+                    SourceItem mItem = micCombo.SelectedItem as SourceItem;
+                    engine.StartMicRelay(mItem != null ? mItem.Id : null);
+                }
+            };
+
+            micVolSlider = new DarkSlider();
+            micVolSlider.Minimum = 0;
+            micVolSlider.Maximum = 150;
+            micVolSlider.Value = 100;
+            micVolSlider.Bounds = new Rectangle(Pad + InnerW - 112, 113, 72, 22);
+            micVolSlider.ValueChanged += delegate
+            {
+                engine.MicGain = micVolSlider.Value / 100f;
+                micVolVal.Text = micVolSlider.Value + "%";
+                if (!suppressEvents) SaveSettings();
+            };
+
+            micVolVal = new Label();
+            micVolVal.Text = "100%";
+            micVolVal.TextAlign = ContentAlignment.MiddleRight;
+            micVolVal.ForeColor = Theme.Muted;
+            micVolVal.BackColor = Theme.Bg;
+            micVolVal.Font = Theme.Font(8.25f, FontStyle.Regular);
+            micVolVal.Bounds = new Rectangle(Pad + InnerW - 38, 113, 38, 20);
+
             // OUTPUT DEVICES header
-            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 112);
+            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 150);
 
             dropdownsPanel = new Panel();
             dropdownsPanel.BackColor = Theme.Bg;
-            dropdownsPanel.Location = new Point(Pad, 136);
+            dropdownsPanel.Location = new Point(Pad, 174);
             dropdownsPanel.Width = InnerW;
 
             addDeviceBtn = new ActionButton();
@@ -575,6 +624,7 @@ namespace MultiHeadphone
             {
                 btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
                 mixerLbl, mixerCombo, boostChk,
+                micToggleBtn, micCombo, micVolSlider, micVolVal,
                 outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
                 testBtn, syncBtn, phonesBtn, shareBtn, cardsPanel, launchAtStartupChk, autoSyncBgChk,
                 statusDot, statusText, versionLbl, quitBtn
@@ -631,6 +681,7 @@ namespace MultiHeadphone
         public void QuitApp()
         {
             reallyExit = true;
+            engine.StopMicRelay();
             engine.Stop();
             RestoreRealSpeakerIfNeeded();
             if (tray != null) tray.Visible = false;
@@ -671,6 +722,7 @@ namespace MultiHeadphone
             if (saveTimer != null) { if (saveTimer.Enabled) WriteSettingsToDisk(); saveTimer.Stop(); saveTimer.Dispose(); }
             if (qrDialog != null && !qrDialog.IsDisposed) { try { qrDialog.Close(); } catch { } }
             phoneServer.Dispose();
+            engine.StopMicRelay();
             engine.Dispose();
             RestoreRealSpeakerIfNeeded();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
@@ -716,6 +768,8 @@ namespace MultiHeadphone
             mixerLbl.ForeColor = Theme.Text; mixerLbl.BackColor = Theme.Bg;
             mixerCombo.BackColor = Theme.WindowBg; mixerCombo.ForeColor = Theme.Text;
             boostChk.ForeColor = Theme.Text; boostChk.BackColor = Theme.Bg;
+            micCombo.BackColor = Theme.WindowBg; micCombo.ForeColor = Theme.Text;
+            micVolVal.ForeColor = Theme.Muted; micVolVal.BackColor = Theme.Bg;
             showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Bg;
             linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Bg;
             launchAtStartupChk.ForeColor = Theme.Text; launchAtStartupChk.BackColor = Theme.Bg;
@@ -854,7 +908,75 @@ namespace MultiHeadphone
                 if (!string.IsNullOrEmpty(prevId) && string.Equals(si.Id, prevId, StringComparison.OrdinalIgnoreCase)) { selIdx = i; break; }
             }
             sourceCombo.SelectedIndex = selIdx;
+            PopulateMicList();
             suppressEvents = false;
+        }
+
+        void PopulateMicList()
+        {
+            if (micCombo == null) return;
+            SourceItem prev = micCombo.SelectedItem as SourceItem;
+            string prevId = prev != null ? prev.Id : null;
+
+            micCombo.Items.Clear();
+            micCombo.Items.Add(new SourceItem { Id = null, ProcessId = 0, Name = "Default Mic", Flow = EDataFlow.Capture });
+            foreach (AudioDeviceInfo d in captureDevices)
+                micCombo.Items.Add(new SourceItem { Id = d.Id, ProcessId = 0, Name = d.Name, Flow = EDataFlow.Capture });
+
+            int selIdx = 0;
+            for (int i = 0; i < micCombo.Items.Count; i++)
+            {
+                SourceItem si = (SourceItem)micCombo.Items[i];
+                if (!string.IsNullOrEmpty(prevId) && string.Equals(si.Id, prevId, StringComparison.OrdinalIgnoreCase))
+                {
+                    selIdx = i;
+                    break;
+                }
+            }
+            micCombo.SelectedIndex = selIdx;
+        }
+
+        void ToggleMicRelay()
+        {
+            if (engine.IsMicRelaying)
+            {
+                engine.StopMicRelay();
+                SetStatus(Theme.Muted, engine.IsSharing ? "Live Mic OFF (audio still sharing)" : "Live Mic OFF");
+            }
+            else
+            {
+                if (!engine.IsSharing)
+                {
+                    ToggleShare();
+                }
+                SourceItem mItem = micCombo.SelectedItem as SourceItem;
+                engine.MicGain = micVolSlider.Value / 100f;
+                engine.StartMicRelay(mItem != null ? mItem.Id : null);
+                SetStatus(Theme.Good, "Live Mic ON - relaying to speakers & all QR phones");
+            }
+            UpdateMicButton();
+        }
+
+        void UpdateMicButton()
+        {
+            if (micToggleBtn == null) return;
+            if (engine.IsMicRelaying)
+            {
+                micToggleBtn.Text = "Mic: LIVE";
+                micToggleBtn.FillColor = Theme.TestActiveBg;
+                micToggleBtn.HoverColor = Theme.Good;
+                micToggleBtn.TextColor = Color.White;
+                micToggleBtn.BorderColor = Color.Transparent;
+            }
+            else
+            {
+                micToggleBtn.Text = "Mic: OFF";
+                micToggleBtn.FillColor = Theme.InputBg;
+                micToggleBtn.HoverColor = Theme.InputHover;
+                micToggleBtn.TextColor = Theme.Text;
+                micToggleBtn.BorderColor = Theme.CardBorder;
+            }
+            micToggleBtn.Invalidate();
         }
 
         AudioDeviceInfo PickUnusedDevice()
@@ -949,8 +1071,12 @@ namespace MultiHeadphone
             mixerLbl.Location = new Point(Pad, 79 + topOffset);
             mixerCombo.Location = new Point(Pad + 102, 74 + topOffset);
             boostChk.Location = new Point(Pad + InnerW - 114, 78 + topOffset);
-            outHdrLbl.Location = new Point(Pad, 112 + topOffset);
-            dropdownsPanel.Location = new Point(Pad, 136 + topOffset);
+            micToggleBtn.Location = new Point(Pad, 110 + topOffset);
+            micCombo.Location = new Point(Pad + 102, 110 + topOffset);
+            micVolSlider.Location = new Point(Pad + InnerW - 112, 113 + topOffset);
+            micVolVal.Location = new Point(Pad + InnerW - 38, 113 + topOffset);
+            outHdrLbl.Location = new Point(Pad, 150 + topOffset);
+            dropdownsPanel.Location = new Point(Pad, 174 + topOffset);
 
             // 1. Output device dropdowns (each dropdown only shows its own device + unused devices)
             dropdownsPanel.SuspendLayout();
@@ -1502,6 +1628,7 @@ namespace MultiHeadphone
                 trayTestItem.Text = "Test Sync";
             }
             testBtn.Invalidate();
+            UpdateMicButton();
         }
 
         void SetStatus(Color dotColor, string msg)
@@ -1556,6 +1683,16 @@ namespace MultiHeadphone
                         {
                             int pt;
                             if (int.TryParse(v, out pt) && pt >= 0 && pt <= 6) phoneServer.DefaultToneMode = pt;
+                        }
+                        else if (k == "MicVolume")
+                        {
+                            int mv;
+                            if (int.TryParse(v, out mv) && mv >= 0 && mv <= 150)
+                            {
+                                micVolSlider.Value = mv;
+                                micVolVal.Text = mv + "%";
+                                engine.MicGain = mv / 100f;
+                            }
                         }
                         else if (k == "VolumeMixer")
                         {
@@ -1672,6 +1809,7 @@ namespace MultiHeadphone
                 sb.AppendLine("PhoneBufferMs=" + phoneServer.TargetBufferMs);
                 sb.AppendLine("PhoneSyncOffsetMs=" + phoneServer.SyncOffsetMs);
                 sb.AppendLine("PhoneDefaultTone=" + phoneServer.DefaultToneMode);
+                sb.AppendLine("MicVolume=" + micVolSlider.Value);
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
                 sb.AppendLine("SlotCount=" + slots.Count);
                 for (int i = 0; i < slots.Count; i++)

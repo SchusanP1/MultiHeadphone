@@ -12,7 +12,8 @@
 
 ![MultiHeadphone Core Capabilities](assets/features-overview.png)
 
-- **QR Code Wi-Fi Streaming to 20+ Phones (Zero App Install)** — Click **QR Phones** to display a single QR code that any number of Android or iPhone guests (up to 64 phones) can scan in Chrome/Safari to join as synchronized live Wi-Fi speakers—auto-synced in under 250 ms via WebSocket timestamps (completely immune to room/crowd noise), with independent phone Volume, Bass/Treble EQ, and Left/Right/Mono/Stereo routing.
+- **QR Code Wi-Fi Streaming to 20+ Phones (iPhone & Android, Zero App Install)** — Click **QR Phones** to display a single QR code that any number of iPhone (iOS Safari) or Android guests (up to 64 phones) can scan to join as synchronized live Wi-Fi speakers—auto-synced in under 250 ms via WebSocket timestamps (immune to room/crowd noise), showing connected device names, a **Sync Device** button on both phone and PC, plus independent Volume, Bass/Treble EQ, and Left/Right/Mono/Stereo routing.
+- **Live Mic Relay Everywhere** — Turn on **Mic: LIVE** right above Output Devices to speak into your PC microphone and broadcast your voice live alongside (or without) music across all connected speakers and all 20+ QR phones simultaneously.
 - **Link Audio to 2–4 PC Devices Simultaneously** — Stream Windows audio at the exact same time to up to 4 output devices (laptop speakers, wired headphones, USB DACs, Bluetooth headsets, or mobile speakers).
 - **Fast (~2s) Non-Pausing Acoustic AutoSync (Noise-Immune Dual-Band)** — Clicking **Sync Audio** (or connecting a new device) syncs in ~2 seconds **without pausing or muting your music**. Primary pass uses inaudible near-ultrasonic (`17.6–19.6 kHz`) chirps above crowd/music noise, with an automatic high-frequency (`13.8–15.8 kHz`) fallback for older Bluetooth codecs—plus automatic background re-sync every 10 minutes.
 - **Per-Device Sound & Equalizer Profiles (7 Modes)** — Choose an independent EQ profile right below each speaker's name (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal (Clear Dialogue)**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can route deep punchy bass to one speaker and crisp treble to another.
@@ -79,8 +80,9 @@ Wireless or virtual speakers can have a slight delay compared to wired speakers.
 
 ### Connect 20+ Phones via QR Code (No App Needed)
 1. Click **QR Phones** (next to **Sync Audio**) to show the QR code for your Wi-Fi or Hotspot network.
-2. Every Android or iPhone scans the **exact same QR code** in its camera/browser and taps **Tap to Listen & Auto-Sync** — each phone synchronizes to the host clock in under 250 ms over WebSocket (100% immune to room/event noise).
-3. Use **Default Phone EQ**, **Wi-Fi Buffer** (`120`/`160`/`220 ms`), **Phone Sync Offset**, and **Allow Firewall (Admin)** inside the QR window for multi-router event setups.
+2. Every iPhone or Android guest scans the **exact same QR code**, optionally enters their **Device Name**, and taps **Tap to Listen & Auto-Sync** (supports iPhone even with the side Silent switch on).
+3. If any phone drifts, tap **Sync Device** on the phone—or select the device in the QR window and click **Sync Selected** / **Sync All Phones**.
+4. Use **Mic: LIVE** right above **Output Devices** anytime to relay your microphone voice to every speaker and phone simultaneously.
 
 ### Per-Device Sound / EQ (Bass, Treble & More)
 Each device card includes a **Sound** dropdown right below the speaker's name with 7 studio-tuned profiles (**Normal**, **Bass (Marshall / MacBook)**, **Treble (Crisp & Airy)**, **Vocal**, **Club / Party**, **Warm / Acoustic**, **Movie / Cinema**) so you can dedicate bass to one speaker and treble to another.
