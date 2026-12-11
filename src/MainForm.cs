@@ -1905,6 +1905,14 @@ namespace MultiHeadphone
                         {
                             phoneServer.SetAllowPhoneMics(v == "1");
                         }
+                        else if (k == "RoomKeyword")
+                        {
+                            if (!string.IsNullOrEmpty(v)) phoneServer.SetRoomKeyword(v);
+                        }
+                        else if (k == "SafeHttps")
+                        {
+                            phoneServer.SetSafeHttpsEnabled(v != "0");
+                        }
                         else if (k == "MicVolume")
                         {
                             int mv;
@@ -2037,6 +2045,8 @@ namespace MultiHeadphone
                 sb.AppendLine("PhoneSyncOffsetMs=" + phoneServer.SyncOffsetMs);
                 sb.AppendLine("PhoneDefaultTone=" + phoneServer.DefaultToneMode);
                 sb.AppendLine("AllowPhoneMics=" + (phoneServer.AllowPhoneMics ? "1" : "0"));
+                sb.AppendLine("RoomKeyword=" + PhoneStreamServer.SanitizeKeyword(phoneServer.RoomKeyword));
+                sb.AppendLine("SafeHttps=" + (phoneServer.SafeHttpsEnabled ? "1" : "0"));
                 sb.AppendLine("MicVolume=" + micVolSlider.Value);
                 sb.AppendLine("MicEchoCancel=" + (micEchoChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));

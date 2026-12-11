@@ -17,6 +17,10 @@ namespace MultiHeadphone
 
         Label hdr;
         ComboBox adapterCombo;
+        Label keyLbl;
+        TextBox keywordBox;
+        ActionButton newKeywordBtn;
+        CheckBox safeHttpsChk;
         Panel qrCard;
         PictureBox qrBox;
         Label urlLbl;
@@ -67,9 +71,9 @@ namespace MultiHeadphone
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            MinimumSize = new Size(420, 620);
+            MinimumSize = new Size(440, 650);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(480, 720);
+            ClientSize = new Size(490, 740);
             DoubleBuffered = true;
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
@@ -80,6 +84,7 @@ namespace MultiHeadphone
             UpdateFirewallButtonState();
 
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+            server.SafeHttpsChanged += OnSafeHttpsChanged;
 
             refreshTimer = new System.Windows.Forms.Timer();
             refreshTimer.Interval = 350;
@@ -87,7 +92,6 @@ namespace MultiHeadphone
             {
                 timerTickCount++;
                 if (timerTickCount % 3 == 0) CheckNetworkChanged();
-                RefreshUrlSchemeIfCertReady();
                 RefreshClients();
             };
             refreshTimer.Start();
@@ -108,6 +112,71 @@ namespace MultiHeadphone
             adapterCombo.ForeColor = Theme.Text;
             adapterCombo.Font = Theme.Font(9.25f, FontStyle.Regular);
             adapterCombo.SelectedIndexChanged += delegate { UpdateQr(); };
+
+            keyLbl = new Label();
+            keyLbl.Text = "Keyword:";
+            keyLbl.AutoSize = false;
+            keyLbl.TextAlign = ContentAlignment.MiddleLeft;
+            keyLbl.ForeColor = Theme.Muted;
+            keyLbl.BackColor = Theme.Bg;
+            keyLbl.Font = Theme.Font(8.5f, FontStyle.Bold);
+
+            keywordBox = new TextBox();
+            keywordBox.Text = server.RoomKeyword ?? "multiheadphone";
+            keywordBox.MaxLength = 24;
+            keywordBox.BackColor = Theme.WindowBg;
+            keywordBox.ForeColor = Theme.Accent;
+            keywordBox.BorderStyle = BorderStyle.FixedSingle;
+            keywordBox.Font = Theme.Font(8.75f, FontStyle.Bold);
+            keywordBox.Leave += delegate { CommitKeywordChange(); };
+            keywordBox.KeyDown += delegate(object ks, KeyEventArgs ke)
+            {
+                if (ke.KeyCode == Keys.Enter)
+                {
+                    ke.SuppressKeyPress = true;
+                    CommitKeywordChange();
+                }
+            };
+
+            newKeywordBtn = new ActionButton();
+            newKeywordBtn.Text = "New";
+            newKeywordBtn.FillColor = Theme.InputBg;
+            newKeywordBtn.HoverColor = Theme.InputHover;
+            newKeywordBtn.TextColor = Theme.Text;
+            newKeywordBtn.BorderColor = Theme.CardBorder;
+            newKeywordBtn.Radius = 2;
+            newKeywordBtn.FontSize = 8.25f;
+            newKeywordBtn.Click += delegate
+            {
+                string kw = PhoneStreamServer.GenerateRoomKeyword();
+                keywordBox.Text = kw;
+                server.SetRoomKeyword(kw);
+                UpdateQr();
+                if (settingsChanged != null) settingsChanged();
+                noteLbl.ForeColor = Theme.Good;
+                noteLbl.Text = "New shared keyword '" + kw + "' ready for everyone!";
+            };
+
+            safeHttpsChk = new CheckBox();
+            safeHttpsChk.Text = "Safe HTTPS";
+            safeHttpsChk.AutoSize = false;
+            safeHttpsChk.ForeColor = Theme.Good;
+            safeHttpsChk.BackColor = Theme.Bg;
+            safeHttpsChk.Font = Theme.Font(8.5f, FontStyle.Bold);
+            suppressEvents = true;
+            safeHttpsChk.Checked = server.SafeHttpsEnabled;
+            suppressEvents = false;
+            safeHttpsChk.CheckedChanged += delegate
+            {
+                if (suppressEvents) return;
+                server.SetSafeHttpsEnabled(safeHttpsChk.Checked);
+                UpdateQr();
+                if (settingsChanged != null) settingsChanged();
+                noteLbl.ForeColor = Theme.Accent;
+                noteLbl.Text = safeHttpsChk.Checked
+                    ? ("Safe HTTPS enabled (" + (server.SafeHttpsStatus ?? "Connecting...") + ")")
+                    : "Using local Wi-Fi HTTP QR (keyword: http://" + server.RoomKeyword + ".local:" + server.Port + ")";
+            };
 
             qrCard = new Panel();
             qrCard.BackColor = Color.White;
@@ -371,19 +440,18 @@ namespace MultiHeadphone
             {
                 if (suppressEvents) return;
                 server.SetAllowPhoneMics(allowPhoneMicChk.Checked);
-                UpdateQr();
                 if (settingsChanged != null) settingsChanged();
                 if (allowPhoneMicChk.Checked)
                 {
                     noteLbl.ForeColor = Theme.Good;
-                    noteLbl.Text = PhoneStreamServer.HasTlsCertificate
-                        ? "Phone Mics ALLOWED (HTTPS). Tap 'Proceed' once on phone for mic access."
-                        : "Phone Mics ALLOWED. Preparing HTTPS QR...";
+                    noteLbl.Text = !string.IsNullOrEmpty(server.SafeHttpsUrl)
+                        ? "Phone Mics ALLOWED over Safe HTTPS (same QR, zero warnings)."
+                        : "Phone Mics ALLOWED. Enable Safe HTTPS above for phone browser mics.";
                 }
                 else
                 {
                     noteLbl.ForeColor = Theme.Muted;
-                    noteLbl.Text = "Phone Mics disabled (instant HTTP QR - zero browser warning).";
+                    noteLbl.Text = "Phone Mics muted by host (QR link unchanged).";
                 }
             };
 
@@ -445,7 +513,8 @@ namespace MultiHeadphone
 
             Controls.AddRange(new Control[]
             {
-                hdr, adapterCombo, qrCard, urlLbl, copyBtn,
+                hdr, adapterCombo, keyLbl, keywordBox, newKeywordBtn, safeHttpsChk,
+                qrCard, urlLbl, copyBtn,
                 countLbl, selectAllChk, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
                 bufLbl, bufCombo,
@@ -456,6 +525,20 @@ namespace MultiHeadphone
             LayoutControls();
         }
 
+        void CommitKeywordChange()
+        {
+            string clean = PhoneStreamServer.SanitizeKeyword(keywordBox.Text);
+            keywordBox.Text = clean;
+            if (!string.Equals(clean, server.RoomKeyword, StringComparison.Ordinal))
+            {
+                server.SetRoomKeyword(clean);
+                UpdateQr();
+                if (settingsChanged != null) settingsChanged();
+                noteLbl.ForeColor = Theme.Good;
+                noteLbl.Text = "Shared keyword updated: " + clean;
+            }
+        }
+
         void LayoutControls()
         {
             if (qrCard == null || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
@@ -463,16 +546,23 @@ namespace MultiHeadphone
             const int pad = 18;
             int innerW = Math.Max(320, ClientSize.Width - pad * 2);
 
-            hdr.Location = new Point(pad, 12);
-            adapterCombo.Bounds = new Rectangle(pad, 32, innerW, 28);
+            hdr.Location = new Point(pad, 10);
+            adapterCombo.Bounds = new Rectangle(pad, 30, innerW, 26);
 
-            // Fixed vertical budget outside QR & clientsList = 360px
-            int availFlex = Math.Max(214, ClientSize.Height - 360);
+            keyLbl.Bounds = new Rectangle(pad, 62, 62, 22);
+            int safeW = Math.Max(96, Math.Min(116, innerW - 246));
+            int kwW = Math.Max(104, innerW - 64 - 48 - safeW - 10);
+            keywordBox.Bounds = new Rectangle(pad + 64, 61, kwW, 22);
+            newKeywordBtn.Bounds = new Rectangle(pad + 64 + kwW + 6, 61, 46, 22);
+            safeHttpsChk.Bounds = new Rectangle(pad + innerW - safeW, 62, safeW, 22);
+
+            // Fixed vertical budget outside QR & clientsList = 386px
+            int availFlex = Math.Max(214, ClientSize.Height - 386);
             int qrSide = Math.Max(150, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.68)));
             if (availFlex - qrSide < 64) qrSide = Math.Max(150, availFlex - 64);
             int listH = Math.Max(64, availFlex - qrSide);
 
-            int y = 66;
+            int y = 92;
             qrCard.Bounds = new Rectangle((ClientSize.Width - qrSide) / 2, y, qrSide, qrSide);
             qrBox.Bounds = new Rectangle(6, 6, Math.Max(32, qrSide - 12), Math.Max(32, qrSide - 12));
             y += qrSide + 8;
@@ -600,28 +690,48 @@ namespace MultiHeadphone
             }
         }
 
-        string BuildQrUrl(string ip)
+        void OnSafeHttpsChanged()
         {
-            bool useHttps = allowPhoneMicChk != null && allowPhoneMicChk.Checked && PhoneStreamServer.HasTlsCertificate;
-            return (useHttps ? "https://" : "http://") + ip + ":" + server.Port;
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed) return;
+                    UpdateQr();
+                    if (!string.IsNullOrEmpty(server.SafeHttpsUrl))
+                    {
+                        noteLbl.ForeColor = Theme.Good;
+                        noteLbl.Text = "Safe HTTPS ready! Single QR works with zero warnings + phone mics.";
+                    }
+                    else if (safeHttpsChk != null && safeHttpsChk.Checked && !string.IsNullOrEmpty(server.SafeHttpsStatus))
+                    {
+                        noteLbl.ForeColor = Theme.Accent;
+                        noteLbl.Text = server.SafeHttpsStatus;
+                    }
+                }));
+            }
+            catch { }
         }
 
-        void RefreshUrlSchemeIfCertReady()
+        string BuildQrUrl(string ip)
         {
-            if (string.IsNullOrEmpty(activeIp) || urlLbl == null) return;
-            string want = BuildQrUrl(activeIp);
-            if (!string.Equals(want, urlLbl.Text, StringComparison.Ordinal))
+            string safe = server.SafeHttpsUrl;
+            if (safeHttpsChk != null && safeHttpsChk.Checked && !string.IsNullOrEmpty(safe))
             {
-                UpdateQr();
+                string kw = PhoneStreamServer.SanitizeKeyword(server.RoomKeyword);
+                string full = safe + "/" + kw;
+                return (full.Length <= 76) ? full : safe;
             }
+            return "http://" + ip + ":" + server.Port;
         }
 
         void UpdateQr()
         {
             AdapterChoice ac = adapterCombo.SelectedItem as AdapterChoice;
-            if (ac == null) return;
-            activeIp = ac.Ip;
-            string url = BuildQrUrl(ac.Ip);
+            string ip = ac != null ? ac.Ip : (!string.IsNullOrEmpty(activeIp) ? activeIp : "127.0.0.1");
+            activeIp = ip;
+            string url = BuildQrUrl(ip);
             urlLbl.Text = url;
             try
             {
@@ -843,6 +953,7 @@ namespace MultiHeadphone
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            server.SafeHttpsChanged -= OnSafeHttpsChanged;
             if (refreshTimer != null)
             {
                 refreshTimer.Stop();

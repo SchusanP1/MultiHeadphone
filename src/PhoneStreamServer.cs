@@ -134,6 +134,12 @@ namespace MultiHeadphone
             public double MicReadPos;
             public int ImaStepL;
             public int ImaStepR;
+            public float LastUpSample;
+            public float HpfPrevIn;
+            public float HpfPrevOut;
+            public float VoiceEnv = 0.08f;
+            public float VoiceGain = 1.6f;
+            public float VoiceGateGain = 0.04f;
 
             public PhoneClient(string id, int slotNumber, string deviceName, string ip, TcpClient tcp, Stream stream)
             {
@@ -175,14 +181,24 @@ namespace MultiHeadphone
         TcpListener listener;
         Thread acceptThread;
         Thread broadcastThread;
+        Thread mdnsThread;
+        UdpClient mdnsUdp;
         AudioEngine engine;
         volatile bool serverRunning;
         int nextClientId = 1;
+
+        readonly object tunnelLock = new object();
+        Process cloudflaredProc;
+        int tunnelGen;
+        volatile string safeHttpsUrl;
+        volatile string safeHttpsStatus = "Off";
 
         public volatile int TargetBufferMs = 200;
         public volatile int SyncOffsetMs = 0;
         public volatile int DefaultToneMode = (int)SlotToneMode.Normal;
         public volatile bool AllowPhoneMics = false;
+        public volatile bool SafeHttpsEnabled = true;
+        public volatile string RoomKeyword = "multiheadphone";
 
         static X509Certificate2 tlsCert;
         static readonly object tlsCertLock = new object();
@@ -191,12 +207,68 @@ namespace MultiHeadphone
 
         public bool IsRunning { get { return serverRunning; } }
         public int Port { get; private set; }
+        public string SafeHttpsUrl { get { return safeHttpsUrl; } }
+        public string SafeHttpsStatus { get { return safeHttpsStatus; } }
         public int ConnectedCount
         {
             get { lock (clientsLock) return clients.Count; }
         }
 
         public event Action ClientsChanged;
+        public event Action SafeHttpsChanged;
+
+        static readonly string[] KeywordWords = new string[]
+        {
+            "sound", "music", "party", "beats", "pulse", "stage",
+            "audio", "waves", "dance", "vibe", "remix", "disco"
+        };
+
+        public static string GenerateRoomKeyword()
+        {
+            Random r = new Random(unchecked((int)Stopwatch.GetTimestamp() ^ Environment.TickCount));
+            string w = KeywordWords[r.Next(KeywordWords.Length)];
+            int num = r.Next(100, 999);
+            return w + "-" + num;
+        }
+
+        public static string SanitizeKeyword(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "multiheadphone";
+            StringBuilder sb = new StringBuilder();
+            string lower = raw.Trim().ToLowerInvariant();
+            for (int i = 0; i < lower.Length && sb.Length < 24; i++)
+            {
+                char ch = lower[i];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')
+                    sb.Append(ch);
+                else if (ch == ' ' || ch == '_')
+                    sb.Append('-');
+            }
+            string s = sb.ToString().Trim('-');
+            return s.Length > 0 ? s : "multiheadphone";
+        }
+
+        public void SetRoomKeyword(string rawKeyword)
+        {
+            RoomKeyword = SanitizeKeyword(rawKeyword);
+            BroadcastConfigUpdate();
+        }
+
+        public void SetSafeHttpsEnabled(bool enabled)
+        {
+            SafeHttpsEnabled = enabled;
+            if (enabled && serverRunning) StartSafeHttpsTunnel();
+            else StopSafeHttpsTunnel();
+        }
+
+        void NotifySafeHttpsChanged()
+        {
+            Action h = SafeHttpsChanged;
+            if (h != null)
+            {
+                try { h(); } catch { }
+            }
+        }
 
         public void Start(AudioEngine audioEngine, int preferredPort)
         {
@@ -235,7 +307,291 @@ namespace MultiHeadphone
             broadcastThread.Priority = ThreadPriority.AboveNormal;
             broadcastThread.Start();
 
-            EnsureTlsCertificateAsync();
+            mdnsThread = new Thread(new ThreadStart(MdnsLoop));
+            mdnsThread.IsBackground = true;
+            mdnsThread.Start();
+
+            if (SafeHttpsEnabled) StartSafeHttpsTunnel();
+        }
+
+        void StartSafeHttpsTunnel()
+        {
+            int gen;
+            lock (tunnelLock)
+            {
+                if (cloudflaredProc != null && !cloudflaredProc.HasExited && !string.IsNullOrEmpty(safeHttpsUrl))
+                    return;
+                gen = ++tunnelGen;
+                KillTunnelProcessLocked();
+                safeHttpsUrl = null;
+                safeHttpsStatus = "Starting Safe HTTPS...";
+            }
+            NotifySafeHttpsChanged();
+
+            int targetPort = Port;
+            Thread t = new Thread(new ThreadStart(delegate { RunSafeHttpsTunnelWorker(gen, targetPort); }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void StopSafeHttpsTunnel()
+        {
+            lock (tunnelLock)
+            {
+                tunnelGen++;
+                KillTunnelProcessLocked();
+                safeHttpsUrl = null;
+                safeHttpsStatus = SafeHttpsEnabled ? "Stopped" : "Off";
+            }
+            NotifySafeHttpsChanged();
+        }
+
+        void KillTunnelProcessLocked()
+        {
+            if (cloudflaredProc != null)
+            {
+                try
+                {
+                    if (!cloudflaredProc.HasExited)
+                    {
+                        cloudflaredProc.Kill();
+                        cloudflaredProc.WaitForExit(1500);
+                    }
+                }
+                catch { }
+                try { cloudflaredProc.Dispose(); } catch { }
+                cloudflaredProc = null;
+            }
+        }
+
+        void RunSafeHttpsTunnelWorker(int gen, int targetPort)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "MultiHeadphone");
+                Directory.CreateDirectory(dir);
+                string exePath = Path.Combine(dir, "cloudflared.exe");
+
+                if (!File.Exists(exePath) || new FileInfo(exePath).Length < 5000000)
+                {
+                    lock (tunnelLock)
+                    {
+                        if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                        safeHttpsStatus = "Preparing Safe HTTPS (one-time download)...";
+                    }
+                    NotifySafeHttpsChanged();
+
+                    string tmpPath = exePath + ".tmp";
+                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "MultiHeadphone");
+                        wc.DownloadFile("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", tmpPath);
+                    }
+                    if (File.Exists(exePath)) File.Delete(exePath);
+                    File.Move(tmpPath, exePath);
+                }
+
+                lock (tunnelLock)
+                {
+                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                    safeHttpsStatus = "Connecting Safe HTTPS tunnel...";
+                }
+                NotifySafeHttpsChanged();
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exePath;
+                psi.Arguments = "tunnel --no-autoupdate --url http://127.0.0.1:" + targetPort;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardError = true;
+                psi.RedirectStandardOutput = true;
+
+                Process proc = Process.Start(psi);
+                if (proc == null) return;
+
+                lock (tunnelLock)
+                {
+                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled)
+                    {
+                        try { proc.Kill(); proc.Dispose(); } catch { }
+                        return;
+                    }
+                    cloudflaredProc = proc;
+                }
+
+                proc.OutputDataReceived += delegate { };
+                proc.BeginOutputReadLine();
+
+                while (true)
+                {
+                    string line = proc.StandardError.ReadLine();
+                    if (line == null) break;
+                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) break;
+                    string url = ExtractTryCloudflareUrl(line);
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        lock (tunnelLock)
+                        {
+                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                            {
+                                safeHttpsUrl = url;
+                                safeHttpsStatus = "Safe HTTPS Active";
+                            }
+                        }
+                        NotifySafeHttpsChanged();
+                    }
+                }
+                try { proc.WaitForExit(1000); } catch { }
+                bool notifyFallback = false;
+                lock (tunnelLock)
+                {
+                    if (cloudflaredProc == proc)
+                    {
+                        try { cloudflaredProc.Dispose(); } catch { }
+                        cloudflaredProc = null;
+                    }
+                    if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl) && serverRunning && SafeHttpsEnabled)
+                    {
+                        safeHttpsStatus = "Local Wi-Fi mode (Safe HTTPS unavailable on this network)";
+                        notifyFallback = true;
+                    }
+                }
+                if (notifyFallback) NotifySafeHttpsChanged();
+            }
+            catch
+            {
+                lock (tunnelLock)
+                {
+                    if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                        safeHttpsStatus = "Offline (using local Wi-Fi)";
+                }
+                NotifySafeHttpsChanged();
+            }
+        }
+
+        static string ExtractTryCloudflareUrl(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return null;
+            int search = 0;
+            while (search < line.Length)
+            {
+                int idx = line.IndexOf("https://", search, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return null;
+                int end = idx + 8;
+                while (end < line.Length)
+                {
+                    char ch = line[end];
+                    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '.')
+                    {
+                        end++;
+                    }
+                    else break;
+                }
+                search = end;
+                string url = line.Substring(idx, end - idx).TrimEnd('.');
+                if (!url.EndsWith(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string host = url.Substring(8);
+                if (string.Equals(host, "api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "www.trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string sub = host.Substring(0, host.Length - ".trycloudflare.com".Length);
+                if (sub.Length < 6 || sub.IndexOf('.') >= 0) continue;
+                return url;
+            }
+            return null;
+        }
+
+        void MdnsLoop()
+        {
+            UdpClient udp = null;
+            try
+            {
+                udp = new UdpClient();
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, 5353));
+                udp.JoinMulticastGroup(IPAddress.Parse("224.0.0.251"));
+                mdnsUdp = udp;
+
+                IPEndPoint mcast = new IPEndPoint(IPAddress.Parse("224.0.0.251"), 5353);
+                while (serverRunning)
+                {
+                    IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                    byte[] pkt = udp.Receive(ref remote);
+                    if (pkt == null || pkt.Length < 12) continue;
+                    if ((pkt[2] & 0x80) != 0) continue; // Only queries
+                    int qd = (pkt[4] << 8) | pkt[5];
+                    if (qd <= 0) continue;
+
+                    int pos = 12;
+                    string qName = ReadDnsName(pkt, ref pos);
+                    if (string.IsNullOrEmpty(qName) || pos + 4 > pkt.Length) continue;
+                    int qType = (pkt[pos] << 8) | pkt[pos + 1];
+                    if (qType != 1 && qType != 255) continue;
+
+                    string kwHost = SanitizeKeyword(RoomKeyword) + ".local";
+                    bool match = string.Equals(qName, kwHost, StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(qName, "multiheadphone.local", StringComparison.OrdinalIgnoreCase);
+                    if (!match) continue;
+
+                    string ipStr = GetLocalIPv4Addresses()[0].Value;
+                    IPAddress ipAddr;
+                    if (!IPAddress.TryParse(ipStr, out ipAddr) || ipAddr.AddressFamily != AddressFamily.InterNetwork) continue;
+
+                    byte[] resp = BuildMdnsAResponse(qName, ipAddr.GetAddressBytes());
+                    try { udp.Send(resp, resp.Length, mcast); } catch { }
+                    if (remote.Port != 5353)
+                    {
+                        try { udp.Send(resp, resp.Length, remote); } catch { }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (udp != null) { try { udp.Close(); } catch { } }
+                mdnsUdp = null;
+            }
+        }
+
+        static string ReadDnsName(byte[] pkt, ref int pos)
+        {
+            StringBuilder sb = new StringBuilder();
+            int steps = 0;
+            while (pos < pkt.Length && steps < 16)
+            {
+                steps++;
+                int len = pkt[pos++];
+                if (len == 0) break;
+                if ((len & 0xC0) != 0 || pos + len > pkt.Length) return null;
+                if (sb.Length > 0) sb.Append('.');
+                sb.Append(Encoding.ASCII.GetString(pkt, pos, len));
+                pos += len;
+            }
+            return sb.ToString();
+        }
+
+        static byte[] BuildMdnsAResponse(string host, byte[] ipv4Bytes)
+        {
+            List<byte> buf = new List<byte>(64);
+            // Header: ID=0, Flags=0x8400 (Response + AA), QD=0, AN=1, NS=0, AR=0
+            buf.AddRange(new byte[] { 0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0 });
+            string[] parts = host.Split('.');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                byte[] lb = Encoding.ASCII.GetBytes(parts[i]);
+                buf.Add((byte)lb.Length);
+                buf.AddRange(lb);
+            }
+            buf.Add(0); // Root
+            // Type A (1), Class IN + cache-flush (0x8001), TTL=120s, RDLEN=4
+            buf.AddRange(new byte[] { 0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4 });
+            buf.AddRange(ipv4Bytes);
+            return buf.ToArray();
         }
 
         public static void EnsureTlsCertificateAsync()
@@ -349,6 +705,12 @@ namespace MultiHeadphone
         public void Stop()
         {
             serverRunning = false;
+            StopSafeHttpsTunnel();
+            if (mdnsUdp != null)
+            {
+                try { mdnsUdp.Close(); } catch { }
+                mdnsUdp = null;
+            }
             if (listener != null)
             {
                 try { listener.Stop(); } catch { }
@@ -368,6 +730,7 @@ namespace MultiHeadphone
             }
             if (acceptThread != null) { try { acceptThread.Join(600); } catch { } acceptThread = null; }
             if (broadcastThread != null) { try { broadcastThread.Join(600); } catch { } broadcastThread = null; }
+            if (mdnsThread != null) { try { mdnsThread.Join(400); } catch { } mdnsThread = null; }
         }
 
         public void Dispose()
@@ -413,9 +776,11 @@ namespace MultiHeadphone
 
         public void BroadcastConfigUpdate()
         {
+            string kw = SanitizeKeyword(RoomKeyword);
             string json = "{\"t\":\"cfg\",\"buf\":" + TargetBufferMs +
                 ",\"off\":" + SyncOffsetMs +
                 ",\"eq\":" + DefaultToneMode +
+                ",\"key\":\"" + kw + "\"" +
                 ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
                 ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
                 ",\"cnt\":" + ConnectedCount + "}";
@@ -684,12 +1049,26 @@ namespace MultiHeadphone
 
                     tcp.ReceiveTimeout = 0; // long-lived WebSocket
                     string ip = "Phone";
-                    try
+                    string cfIp = ExtractHeader(reqText, "CF-Connecting-IP");
+                    string xff = ExtractHeader(reqText, "X-Forwarded-For");
+                    if (!string.IsNullOrEmpty(cfIp))
                     {
-                        IPEndPoint ep = tcp.Client.RemoteEndPoint as IPEndPoint;
-                        if (ep != null) ip = ep.Address.ToString();
+                        ip = cfIp.Trim();
                     }
-                    catch { }
+                    else if (!string.IsNullOrEmpty(xff))
+                    {
+                        int comma = xff.IndexOf(',');
+                        ip = (comma > 0 ? xff.Substring(0, comma) : xff).Trim();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            IPEndPoint ep = tcp.Client.RemoteEndPoint as IPEndPoint;
+                            if (ep != null) ip = ep.Address.ToString();
+                        }
+                        catch { }
+                    }
 
                     int num = Interlocked.Increment(ref nextClientId);
                     string uaName = ParseUserAgentDeviceName(ExtractHeader(reqText, "User-Agent"));
@@ -700,8 +1079,10 @@ namespace MultiHeadphone
                         registered = new PhoneClient("P" + num, slotNum, uaName, ip, tcp, stream);
                         clients.Add(registered);
                     }
+                    string kw = SanitizeKeyword(RoomKeyword);
                     string welcome = "{\"t\":\"welcome\",\"id\":\"" + registered.Id +
                         "\",\"num\":" + registered.SlotNumber +
+                        ",\"key\":\"" + kw + "\"" +
                         ",\"allowMic\":" + (AllowPhoneMics ? "true" : "false") +
                         ",\"hasHttps\":" + (HasTlsCertificate ? "true" : "false") +
                         ",\"buf\":" + TargetBufferMs +
@@ -845,29 +1226,56 @@ namespace MultiHeadphone
                     int count = payload[2] | (payload[3] << 8);
                     int maxSamples = (len - 4) / 2;
                     if (count > maxSamples) count = maxSamples;
+                    bool spkNow = (flags & 1) != 0;
                     if (count > 0)
                     {
                         int upCount = count * 3;
                         float[] upL = new float[upCount];
                         float[] upR = new float[upCount];
-                        float prev = 0f;
+                        float prev = c.LastUpSample;
+                        float targetGate = spkNow ? 1.0f : 0.04f;
                         for (int i = 0; i < count; i++)
                         {
                             int off = 4 + i * 2;
                             short s = (short)(payload[off] | (payload[off + 1] << 8));
                             float cur = s / 32768f;
-                            if (i == 0) prev = cur;
-                            float a = prev + (cur - prev) * (1.0f / 3.0f);
-                            float b = prev + (cur - prev) * (2.0f / 3.0f);
-                            int baseIdx = i * 3;
-                            upL[baseIdx] = a; upR[baseIdx] = a;
-                            upL[baseIdx + 1] = b; upR[baseIdx + 1] = b;
-                            upL[baseIdx + 2] = cur; upR[baseIdx + 2] = cur;
+                            float s0 = prev + (cur - prev) * (1.0f / 3.0f);
+                            float s1 = prev + (cur - prev) * (2.0f / 3.0f);
+                            float s2 = cur;
                             prev = cur;
+
+                            int baseIdx = i * 3;
+                            for (int k = 0; k < 3; k++)
+                            {
+                                float raw = (k == 0) ? s0 : ((k == 1) ? s1 : s2);
+                                float hp = 0.9844f * (c.HpfPrevOut + raw - c.HpfPrevIn);
+                                c.HpfPrevIn = raw;
+                                c.HpfPrevOut = hp;
+
+                                if (targetGate > c.VoiceGateGain)
+                                    c.VoiceGateGain = c.VoiceGateGain * 0.92f + targetGate * 0.08f;
+                                else
+                                    c.VoiceGateGain = c.VoiceGateGain * 0.9992f + targetGate * 0.0008f;
+
+                                float absHp = hp < 0f ? -hp : hp;
+                                if (spkNow)
+                                {
+                                    if (absHp > c.VoiceEnv) c.VoiceEnv = c.VoiceEnv * 0.992f + absHp * 0.008f;
+                                    else c.VoiceEnv = c.VoiceEnv * 0.9997f + absHp * 0.0003f;
+                                    float targetGain = 0.28f / Math.Max(0.03f, c.VoiceEnv);
+                                    if (targetGain < 0.65f) targetGain = 0.65f;
+                                    else if (targetGain > 4.0f) targetGain = 4.0f;
+                                    c.VoiceGain = c.VoiceGain * 0.9985f + targetGain * 0.0015f;
+                                }
+
+                                float outV = SoftLimitSample(hp * c.VoiceGain * c.VoiceGateGain);
+                                upL[baseIdx + k] = outV;
+                                upR[baseIdx + k] = outV;
+                            }
                         }
+                        c.LastUpSample = prev;
                         c.MicRing.WriteFrames(upL, upR, upCount);
                     }
-                    bool spkNow = (flags & 1) != 0;
                     long nowTick = Stopwatch.GetTimestamp();
                     if (spkNow) c.LastSpeakingTick = nowTick;
                     bool newSpeaking = spkNow || ((nowTick - c.LastSpeakingTick) < (Stopwatch.Frequency * 35 / 100));
@@ -938,6 +1346,7 @@ namespace MultiHeadphone
         {
             float[] left = new float[PacketFrames];
             float[] right = new float[PacketFrames];
+            float[] rawPhoneSum = new float[PacketFrames];
             float[] phoneMix = new float[PacketFrames];
             float[] allLeft = new float[PacketFrames];
             float[] allRight = new float[PacketFrames];
@@ -1094,15 +1503,19 @@ namespace MultiHeadphone
                 }
 
                 Dictionary<PhoneClient, float[]> perPhoneAudio = null;
+                int speakingCount = 0;
+                float mixScale = 1.0f;
                 if (anyPhoneMicActive)
                 {
-                    Array.Clear(phoneMix, 0, PacketFrames);
+                    Array.Clear(rawPhoneSum, 0, PacketFrames);
                     perPhoneAudio = new Dictionary<PhoneClient, float[]>();
                     for (int ci = 0; ci < cnt; ci++)
                     {
                         PhoneClient c = snapshot[ci];
                         if (!AllowPhoneMics || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.14 || c.MicRing.WritePosition < 1600)
                             continue;
+
+                        if (c.IsSpeaking) speakingCount++;
 
                         double prTarget = c.MicRing.EstimatedWritePositionNow - c.MicRing.SampleRate * 0.030 - PacketFrames;
                         double prMax = c.MicRing.WritePosition - PacketFrames - 16.0;
@@ -1120,16 +1533,21 @@ namespace MultiHeadphone
                             c.MicRing.SampleInterpolated(c.MicReadPos, out pl, out pr);
                             c.MicReadPos += prStep;
                             own[i] = pl;
-                            phoneMix[i] += pl;
+                            rawPhoneSum[i] += pl;
                         }
                         perPhoneAudio[c] = own;
                     }
+                    if (speakingCount < 1) speakingCount = 1;
+                    mixScale = (speakingCount > 1) ? (float)(1.0 / Math.Sqrt(speakingCount)) : 1.0f;
                     for (int i = 0; i < PacketFrames; i++)
                     {
-                        float pv = phoneMix[i];
-                        if (pv > 1f) phoneMix[i] = 1f; else if (pv < -1f) phoneMix[i] = -1f;
+                        phoneMix[i] = SoftLimitSample(rawPhoneSum[i] * mixScale);
                     }
-                    if (eng != null) eng.PhoneMicRing.WriteFrames(phoneMix, phoneMix, PacketFrames);
+                    if (eng != null)
+                    {
+                        eng.PhoneMicRing.WriteFrames(phoneMix, phoneMix, PacketFrames);
+                        eng.EnsurePhoneMicLocalPlayback();
+                    }
                 }
 
                 double playAtMs = GetServerTimeMs() + TargetBufferMs + SyncOffsetMs;
@@ -1144,12 +1562,9 @@ namespace MultiHeadphone
                 {
                     for (int i = 0; i < PacketFrames; i++)
                     {
-                        float al = left[i] + phoneMix[i];
-                        float ar = right[i] + phoneMix[i];
-                        if (al > 1f) al = 1f; else if (al < -1f) al = -1f;
-                        if (ar > 1f) ar = 1f; else if (ar < -1f) ar = -1f;
-                        allLeft[i] = al;
-                        allRight[i] = ar;
+                        float pm = rawPhoneSum[i] * mixScale;
+                        allLeft[i] = SoftLimitSample(left[i] + pm);
+                        allRight[i] = SoftLimitSample(right[i] + pm);
                     }
                     byte[] sharedFrame = WrapWsFrame(0x2, EncodeImaAdpcmPacket(allLeft, allRight, PacketFrames, playAtMs, ref stepL, ref stepR));
                     for (int ci = 0; ci < cnt; ci++)
@@ -1162,15 +1577,13 @@ namespace MultiHeadphone
                         }
                         else
                         {
+                            int otherTalkers = (c.IsSpeaking && speakingCount > 1) ? (speakingCount - 1) : speakingCount;
+                            float otherScale = (otherTalkers > 1) ? (float)(1.0 / Math.Sqrt(otherTalkers)) : 1.0f;
                             for (int i = 0; i < PacketFrames; i++)
                             {
-                                float other = phoneMix[i] - own[i];
-                                float sl = left[i] + other;
-                                float sr = right[i] + other;
-                                if (sl > 1f) sl = 1f; else if (sl < -1f) sl = -1f;
-                                if (sr > 1f) sr = 1f; else if (sr < -1f) sr = -1f;
-                                selfLeft[i] = sl;
-                                selfRight[i] = sr;
+                                float other = (rawPhoneSum[i] - own[i]) * otherScale;
+                                selfLeft[i] = SoftLimitSample(left[i] + other);
+                                selfRight[i] = SoftLimitSample(right[i] + other);
                             }
                             byte[] selfFrame = WrapWsFrame(0x2, EncodeImaAdpcmPacket(selfLeft, selfRight, PacketFrames, playAtMs, ref c.ImaStepL, ref c.ImaStepR));
                             c.EnqueueAudio(selfFrame);
@@ -1281,6 +1694,15 @@ namespace MultiHeadphone
             return predictor;
         }
 
+        static float SoftLimitSample(float x)
+        {
+            float ax = x < 0f ? -x : x;
+            if (ax <= 0.85f) return x;
+            float excess = ax - 0.85f;
+            float lim = 0.85f + 0.145f * (excess / (0.15f + excess));
+            return x < 0f ? -lim : lim;
+        }
+
         static int Clamp16(int v)
         {
             if (v > 32767) return 32767;
@@ -1322,7 +1744,7 @@ namespace MultiHeadphone
 
         static string ReadHttpHeaders(Stream s)
         {
-            byte[] buf = new byte[4096];
+            byte[] buf = new byte[16384];
             int total = 0;
             while (total < buf.Length)
             {
@@ -1464,7 +1886,10 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       <p class='sub'>Live Wi-Fi Speaker &bull; iPhone &amp; Android</p>
     </div>
   </div>
-  <div id='badge' class='pill'>Auto-connecting...</div>
+  <div style='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px'>
+    <div id='badge' class='pill' style='margin-bottom:0'>Auto-connecting...</div>
+    <div id='roomPill' class='pill' style='margin-bottom:0;background:#1e293b;color:#38bdf8'>Key: &mdash;</div>
+  </div>
 
   <div class='row'>
     <label><span>Device Name</span></label>
@@ -1527,7 +1952,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   var micOn=false, micStream=null, micSrc=null, micProc=null, micMute=null;
 
   var devNumEl=document.getElementById('devNum'), devTitleEl=document.getElementById('devTitle');
-  var badge=document.getElementById('badge'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), micBtn=document.getElementById('micBtn'), stats=document.getElementById('stats');
+  var badge=document.getElementById('badge'), roomPill=document.getElementById('roomPill'), go=document.getElementById('go'), syncBtn=document.getElementById('syncBtn'), micBtn=document.getElementById('micBtn'), stats=document.getElementById('stats');
   var devName=document.getElementById('devName');
   var vol=document.getElementById('vol'), volV=document.getElementById('volV');
   var eq=document.getElementById('eq'), off=document.getElementById('off'), offV=document.getElementById('offV');
@@ -1733,12 +2158,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
   function startMic(){
     if(!allowMic){ updateMicUi(false); return; }
     if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-      if(location.protocol!=='https:' && hasHttps){
-        stats.textContent='Opening secure HTTPS for phone microphone...';
-        location.href='https://'+location.host+'/?mic=1';
-      }else{
-        stats.textContent='Browser blocked mic on HTTP. Allow HTTPS on prompt and retry.';
-      }
+      stats.textContent='Phone Mic needs Safe HTTPS URL (enable Safe HTTPS on PC QR window).';
       return;
     }
     unlockAudio();
@@ -1903,6 +2323,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       if(typeof ev.data==='string'){
         var d=JSON.parse(ev.data);
         if(typeof d.num==='number') setSlotDisplay(d.num);
+        if(typeof d.key==='string' && d.key) roomPill.textContent='Key: '+d.key;
         if(typeof d.allowMic==='boolean') allowMic=d.allowMic;
         if(typeof d.hasHttps==='boolean') hasHttps=d.hasHttps;
         if(typeof d.buf==='number') targetBufMs=d.buf;

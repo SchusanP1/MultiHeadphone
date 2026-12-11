@@ -319,7 +319,13 @@ namespace MultiHeadphone
         readonly List<Thread> renderThreads = new List<Thread>();
         StereoRingBuffer ring;
         string activeCaptureDeviceId;
+        string activeDirectDeviceId;
+        readonly HashSet<string> activeRenderLoopIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly object sync = new object();
+
+        readonly object phoneLocalSync = new object();
+        volatile bool phoneLocalRunning;
+        Thread phoneLocalThread;
 
         volatile bool micRunning;
         Thread micRelayThread;
@@ -403,6 +409,8 @@ namespace MultiHeadphone
                 BeginTimerBoost();
                 ring = new StereoRingBuffer(sampleRate);
                 activeCaptureDeviceId = null;
+                activeDirectDeviceId = null;
+                activeRenderLoopIds.Clear();
                 testing = true;
                 running = true;
                 UpdateActiveNonBuiltInCount(outputs);
@@ -413,6 +421,7 @@ namespace MultiHeadphone
                     if (slot == null || string.IsNullOrEmpty(slot.DeviceId)) continue;
                     if (!started.Add(slot.DeviceId)) continue;
 
+                    activeRenderLoopIds.Add(slot.DeviceId);
                     OutputSlotConfig captured = slot;
                     Thread t = new Thread(new ThreadStart(delegate { RenderLoop(captured); }));
                     t.IsBackground = true;
@@ -453,6 +462,8 @@ namespace MultiHeadphone
                 {
                     ring = new StereoRingBuffer(48000);
                     activeCaptureDeviceId = null;
+                    activeDirectDeviceId = null;
+                    activeRenderLoopIds.Clear();
                     testing = false;
                     running = true;
                     UpdateActiveNonBuiltInCount(outputs);
@@ -469,6 +480,7 @@ namespace MultiHeadphone
                     {
                         if (slot == null || string.IsNullOrEmpty(slot.DeviceId)) continue;
                         if (!startedApp.Add(slot.DeviceId)) continue;
+                        activeRenderLoopIds.Add(slot.DeviceId);
                         OutputSlotConfig captured = slot;
                         Thread t = new Thread(new ThreadStart(delegate { RenderLoop(captured); }));
                         t.IsBackground = true;
@@ -496,6 +508,8 @@ namespace MultiHeadphone
                 int capRate = ProbeMixSampleRate(capId);
                 ring = new StereoRingBuffer(capRate);
                 activeCaptureDeviceId = capId;
+                activeDirectDeviceId = null;
+                activeRenderLoopIds.Clear();
                 testing = false;
                 running = true;
                 UpdateActiveNonBuiltInCount(outputs);
@@ -516,6 +530,7 @@ namespace MultiHeadphone
 
                     if (flowCopy == EDataFlow.Render && string.Equals(slot.DeviceId, capId, StringComparison.OrdinalIgnoreCase))
                     {
+                        activeDirectDeviceId = slot.DeviceId;
                         OutputSlotConfig directSlot = slot;
                         directControlThread = new Thread(new ThreadStart(delegate { DirectEndpointControlLoop(directSlot); }));
                         directControlThread.IsBackground = true;
@@ -524,6 +539,7 @@ namespace MultiHeadphone
                         continue;
                     }
 
+                    activeRenderLoopIds.Add(slot.DeviceId);
                     OutputSlotConfig captured = slot;
                     Thread t = new Thread(new ThreadStart(delegate { RenderLoop(captured); }));
                     t.IsBackground = true;
@@ -557,6 +573,8 @@ namespace MultiHeadphone
 
                 ring = new StereoRingBuffer(48000);
                 activeCaptureDeviceId = null;
+                activeDirectDeviceId = null;
+                activeRenderLoopIds.Clear();
                 testing = true;
                 running = true;
                 UpdateActiveNonBuiltInCount(outputs);
@@ -572,6 +590,7 @@ namespace MultiHeadphone
                     if (slot == null || string.IsNullOrEmpty(slot.DeviceId)) continue;
                     if (!started.Add(slot.DeviceId)) continue;
 
+                    activeRenderLoopIds.Add(slot.DeviceId);
                     OutputSlotConfig captured = slot;
                     Thread t = new Thread(new ThreadStart(delegate { RenderLoop(captured); }));
                     t.IsBackground = true;
@@ -590,6 +609,8 @@ namespace MultiHeadphone
                 running = false;
                 testing = false;
                 activeCaptureDeviceId = null;
+                activeDirectDeviceId = null;
+                activeRenderLoopIds.Clear();
                 activeNonBuiltInSlotCount = 0;
 
                 if (sourceThread != null)
@@ -649,7 +670,155 @@ namespace MultiHeadphone
             }
         }
 
-        public void Dispose() { StopMicRelay(); Stop(); }
+        public void StopPhoneMicLocal()
+        {
+            lock (phoneLocalSync)
+            {
+                phoneLocalRunning = false;
+                if (phoneLocalThread != null)
+                {
+                    try { phoneLocalThread.Join(1000); } catch { }
+                    phoneLocalThread = null;
+                }
+            }
+        }
+
+        public void EnsurePhoneMicLocalPlayback()
+        {
+            if (testing) return;
+            string targetId = null;
+            lock (sync)
+            {
+                if (!string.IsNullOrEmpty(activeDirectDeviceId))
+                {
+                    targetId = activeDirectDeviceId;
+                }
+                else if (!running)
+                {
+                    try { targetId = AudioDevices.GetDefaultDeviceId(EDataFlow.Render); } catch { }
+                }
+                if (string.IsNullOrEmpty(targetId) || activeRenderLoopIds.Contains(targetId))
+                    return;
+            }
+
+            lock (phoneLocalSync)
+            {
+                if (phoneLocalRunning) return;
+                phoneLocalRunning = true;
+                string capturedId = targetId;
+                phoneLocalThread = new Thread(new ThreadStart(delegate { PhoneMicLocalLoop(capturedId); }));
+                phoneLocalThread.IsBackground = true;
+                phoneLocalThread.Priority = ThreadPriority.Highest;
+                phoneLocalThread.SetApartmentState(ApartmentState.MTA);
+                phoneLocalThread.Start();
+            }
+        }
+
+        void PhoneMicLocalLoop(string deviceId)
+        {
+            IntPtr mmcss = NativeAudioTiming.EnterProAudio();
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IAudioClient client = null;
+            IAudioRenderClient render = null;
+            IntPtr fmt = IntPtr.Zero;
+
+            try
+            {
+                en = AudioDevices.CreateEnumerator();
+                if (en.GetDevice(deviceId, out dev) != 0 || dev == null) return;
+                Guid iidClient = AudioGuids.IID_IAudioClient;
+                object obj;
+                if (dev.Activate(ref iidClient, AudioDevices.CLSCTX_ALL, IntPtr.Zero, out obj) != 0 || obj == null) return;
+                client = (IAudioClient)obj;
+                obj = null;
+
+                if (client.GetMixFormat(out fmt) != 0 || fmt == IntPtr.Zero) return;
+                WaveFormatEx wf = (WaveFormatEx)Marshal.PtrToStructure(fmt, typeof(WaveFormatEx));
+                bool isFloat = AudioDevices.IsFloatFormat(fmt);
+                int outChannels = Math.Max(1, (int)wf.Channels);
+                int outRate = wf.SamplesPerSec > 0 ? (int)wf.SamplesPerSec : 48000;
+                int bytesPerSample = Math.Max(1, wf.BitsPerSample / 8);
+
+                if (client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.None, 300000, 0, fmt, IntPtr.Zero) != 0)
+                    return;
+
+                uint bufferFrameCount;
+                client.GetBufferSize(out bufferFrameCount);
+
+                Guid iidRen = AudioGuids.IID_IAudioRenderClient;
+                if (client.GetService(ref iidRen, out obj) != 0 || obj == null) return;
+                render = (IAudioRenderClient)obj;
+                obj = null;
+
+                if (client.Start() != 0) return;
+
+                bool lockedPos = false;
+                double readPos = 0.0;
+                byte[] outBytes = new byte[bufferFrameCount * wf.BlockAlign];
+
+                while (phoneLocalRunning && PhoneMicRing.SecondsSinceLastWrite < 0.35)
+                {
+                    if (testing) break;
+                    uint padding;
+                    if (client.GetCurrentPadding(out padding) != 0) break;
+                    uint avail = bufferFrameCount > padding ? (bufferFrameCount - padding) : 0;
+                    if (avail == 0) { Thread.Sleep(2); continue; }
+
+                    double ratio = (double)PhoneMicRing.SampleRate / outRate;
+                    double target = PhoneMicRing.EstimatedWritePositionNow + (padding * ratio) - (PhoneMicRing.SampleRate * 0.035);
+                    double maxPos = PhoneMicRing.WritePosition - (avail * ratio) - 16.0;
+                    if (target > maxPos) target = maxPos;
+                    if (!lockedPos || Math.Abs(target - readPos) > PhoneMicRing.SampleRate * 0.080)
+                    {
+                        readPos = target;
+                        lockedPos = true;
+                    }
+                    double step = ratio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (target - readPos) / (PhoneMicRing.SampleRate * 0.4))));
+
+                    IntPtr ptr;
+                    if (render.GetBuffer(avail, out ptr) != 0) break;
+                    try
+                    {
+                        int n = (int)avail;
+                        int needBytes = n * wf.BlockAlign;
+                        if (outBytes.Length < needBytes) outBytes = new byte[needBytes];
+                        float gain = masterGain;
+                        int off = 0;
+                        for (int i = 0; i < n; i++)
+                        {
+                            float pmL, pmR;
+                            PhoneMicRing.SampleInterpolated(readPos, out pmL, out pmR);
+                            readPos += step;
+                            float oL = SoftLimit(pmL * 1.15f) * gain;
+                            float oR = SoftLimit(pmR * 1.15f) * gain;
+                            if (oL > 1f) oL = 1f; else if (oL < -1f) oL = -1f;
+                            if (oR > 1f) oR = 1f; else if (oR < -1f) oR = -1f;
+                            EncodeSampleFrame(outBytes, ref off, oL, oR, outChannels, bytesPerSample, isFloat);
+                        }
+                        Marshal.Copy(outBytes, 0, ptr, needBytes);
+                    }
+                    finally
+                    {
+                        render.ReleaseBuffer(avail, AudioClientBufferFlags.None);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                phoneLocalRunning = false;
+                if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
+                if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+                if (render != null) { try { Marshal.FinalReleaseComObject(render); } catch { } render = null; }
+                if (client != null) { try { Marshal.FinalReleaseComObject(client); } catch { } client = null; }
+                if (dev != null) { try { Marshal.FinalReleaseComObject(dev); } catch { } dev = null; }
+                if (en != null) { try { Marshal.FinalReleaseComObject(en); } catch { } en = null; }
+                NativeAudioTiming.LeaveProAudio(mmcss);
+            }
+        }
+
+        public void Dispose() { StopPhoneMicLocal(); StopMicRelay(); Stop(); }
 
         void ReportError(string msg)
         {
