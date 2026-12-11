@@ -1379,6 +1379,7 @@ namespace MultiHeadphone
                 long spkTimeout = Stopwatch.Frequency * 40 / 100;
                 bool anySpeakingChanged = false;
                 bool anyPhoneMicActive = false;
+                bool anyPhoneSpeakingNow = false;
                 for (int i = 0; i < cnt; i++)
                 {
                     PhoneClient c = snapshot[i];
@@ -1387,8 +1388,11 @@ namespace MultiHeadphone
                         c.IsSpeaking = false;
                         anySpeakingChanged = true;
                     }
-                    if (AllowPhoneMics && c.MicEnabled && c.MicRing.SecondsSinceLastWrite < 0.14 && c.MicRing.WritePosition >= 1600)
+                    if (AllowPhoneMics && c.MicEnabled && c.MicRing.SecondsSinceLastWrite < 0.35 && c.MicRing.WritePosition >= 1600)
+                    {
                         anyPhoneMicActive = true;
+                        if (c.IsSpeaking) anyPhoneSpeakingNow = true;
+                    }
                     else
                         c.MicReadLocked = false;
                 }
@@ -1471,6 +1475,12 @@ namespace MultiHeadphone
                     Array.Clear(right, 0, PacketFrames);
                 }
 
+                if (eng != null && eng.IsPlayingPhoneMicOnCaptureDevice && anyPhoneSpeakingNow)
+                {
+                    Array.Clear(left, 0, PacketFrames);
+                    Array.Clear(right, 0, PacketFrames);
+                }
+
                 if (micActive)
                 {
                     double micRatio = (double)micRb.SampleRate / SampleRate;
@@ -1512,20 +1522,20 @@ namespace MultiHeadphone
                     for (int ci = 0; ci < cnt; ci++)
                     {
                         PhoneClient c = snapshot[ci];
-                        if (!AllowPhoneMics || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.14 || c.MicRing.WritePosition < 1600)
+                        if (!AllowPhoneMics || !c.MicEnabled || c.MicRing.SecondsSinceLastWrite >= 0.35 || c.MicRing.WritePosition < 1600)
                             continue;
 
                         if (c.IsSpeaking) speakingCount++;
 
-                        double prTarget = c.MicRing.EstimatedWritePositionNow - c.MicRing.SampleRate * 0.030 - PacketFrames;
+                        double prTarget = c.MicRing.WritePosition - (c.MicRing.SampleRate * 0.085) - PacketFrames;
                         double prMax = c.MicRing.WritePosition - PacketFrames - 16.0;
                         if (prTarget > prMax) prTarget = prMax;
-                        if (!c.MicReadLocked || Math.Abs(prTarget - c.MicReadPos) > c.MicRing.SampleRate * 0.080)
+                        if (!c.MicReadLocked || Math.Abs(prTarget - c.MicReadPos) > c.MicRing.SampleRate * 0.180)
                         {
                             c.MicReadPos = prTarget;
                             c.MicReadLocked = true;
                         }
-                        double prStep = 1.0 + Math.Max(-0.004, Math.Min(0.004, (prTarget - c.MicReadPos) / (c.MicRing.SampleRate * 0.5)));
+                        double prStep = 1.0 + Math.Max(-0.003, Math.Min(0.003, (prTarget - c.MicReadPos) / (c.MicRing.SampleRate * 0.5)));
                         float[] own = new float[PacketFrames];
                         for (int i = 0; i < PacketFrames; i++)
                         {

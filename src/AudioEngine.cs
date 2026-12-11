@@ -336,6 +336,14 @@ namespace MultiHeadphone
         public volatile bool HasRemotePhoneClients = false;
         volatile int activeNonBuiltInSlotCount = 0;
         volatile float micDuckFactor = 1.0f;
+        volatile bool phoneLocalOnCapDev;
+        volatile bool renderLoopOnCapDev;
+        public volatile bool IsPlayingPhoneMicOnCaptureDevice;
+
+        void RefreshCapturePhoneMicFlag()
+        {
+            IsPlayingPhoneMicOnCaptureDevice = phoneLocalOnCapDev || renderLoopOnCapDev;
+        }
 
         static bool IsLikelyBuiltInSpeaker(OutputSlotConfig slot)
         {
@@ -753,28 +761,36 @@ namespace MultiHeadphone
 
                 if (client.Start() != 0) return;
 
+                bool isCapDev = !string.IsNullOrEmpty(activeCaptureDeviceId) &&
+                                string.Equals(deviceId, activeCaptureDeviceId, StringComparison.OrdinalIgnoreCase);
+                if (isCapDev)
+                {
+                    phoneLocalOnCapDev = true;
+                    RefreshCapturePhoneMicFlag();
+                }
+
                 bool lockedPos = false;
                 double readPos = 0.0;
                 byte[] outBytes = new byte[bufferFrameCount * wf.BlockAlign];
 
-                while (phoneLocalRunning && PhoneMicRing.SecondsSinceLastWrite < 0.35)
+                while (phoneLocalRunning && PhoneMicRing.SecondsSinceLastWrite < 0.60)
                 {
                     if (testing) break;
                     uint padding;
                     if (client.GetCurrentPadding(out padding) != 0) break;
                     uint avail = bufferFrameCount > padding ? (bufferFrameCount - padding) : 0;
-                    if (avail == 0) { Thread.Sleep(2); continue; }
+                    if (avail < (uint)Math.Max(128, outRate / 100)) { Thread.Sleep(4); continue; }
 
                     double ratio = (double)PhoneMicRing.SampleRate / outRate;
-                    double target = PhoneMicRing.EstimatedWritePositionNow + (padding * ratio) - (PhoneMicRing.SampleRate * 0.035);
+                    double target = PhoneMicRing.WritePosition - (PhoneMicRing.SampleRate * 0.095);
                     double maxPos = PhoneMicRing.WritePosition - (avail * ratio) - 16.0;
                     if (target > maxPos) target = maxPos;
-                    if (!lockedPos || Math.Abs(target - readPos) > PhoneMicRing.SampleRate * 0.080)
+                    if (!lockedPos || Math.Abs(target - readPos) > PhoneMicRing.SampleRate * 0.180)
                     {
                         readPos = target;
                         lockedPos = true;
                     }
-                    double step = ratio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (target - readPos) / (PhoneMicRing.SampleRate * 0.4))));
+                    double step = ratio * (1.0 + Math.Max(-0.003, Math.Min(0.003, (target - readPos) / (PhoneMicRing.SampleRate * 0.5))));
 
                     IntPtr ptr;
                     if (render.GetBuffer(avail, out ptr) != 0) break;
@@ -808,6 +824,8 @@ namespace MultiHeadphone
             finally
             {
                 phoneLocalRunning = false;
+                phoneLocalOnCapDev = false;
+                RefreshCapturePhoneMicFlag();
                 if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
                 if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
                 if (render != null) { try { Marshal.FinalReleaseComObject(render); } catch { } render = null; }
@@ -1814,7 +1832,16 @@ namespace MultiHeadphone
                     StereoRingBuffer micRb = ActiveMicRing;
                     bool micActiveNow = !testing && micRb != null && micRb.SecondsSinceLastWrite < 0.08 && micRb.WritePosition >= 1600;
                     StereoRingBuffer pMicRb = PhoneMicRing;
-                    bool phoneMicActiveNow = !testing && pMicRb != null && pMicRb.SecondsSinceLastWrite < 0.14 && pMicRb.WritePosition >= 1600;
+                    bool phoneMicActiveNow = !testing && pMicRb != null && pMicRb.SecondsSinceLastWrite < 0.45 && pMicRb.WritePosition >= 1600;
+                    if (string.Equals(slot.DeviceId, activeCaptureDeviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool nowPlayingOnCap = phoneMicActiveNow && slot.VolumePercent > 0 && masterGain > 0.001f;
+                        if (renderLoopOnCapDev != nowPlayingOnCap)
+                        {
+                            renderLoopOnCapDev = nowPlayingOnCap;
+                            RefreshCapturePhoneMicFlag();
+                        }
+                    }
                     if (stale || rb.WritePosition < baseDelayFrames + avail * rateRatio)
                     {
                         float[] silentChirp = slot.LiveChirpActive ? slot.LiveChirp : null;
@@ -1886,15 +1913,15 @@ namespace MultiHeadphone
                             if (phoneMicActiveNow)
                             {
                                 double pRatio = (double)pMicRb.SampleRate / outRate;
-                                double pTarget = pMicRb.EstimatedWritePositionNow + (padding * pRatio) - (pMicRb.SampleRate * 0.035);
+                                double pTarget = pMicRb.WritePosition - (pMicRb.SampleRate * 0.095);
                                 double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
                                 if (pTarget > pMax) pTarget = pMax;
-                                if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.075)
+                                if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.180)
                                 {
                                     phoneMicReadPos = pTarget;
                                     phoneMicLocked = true;
                                 }
-                                pMicStep = pRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.4))));
+                                pMicStep = pRatio * (1.0 + Math.Max(-0.003, Math.Min(0.003, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.5))));
                             }
                             else { phoneMicLocked = false; }
 
@@ -1907,8 +1934,8 @@ namespace MultiHeadphone
                                     int needBytesMic = nm * wf.BlockAlign;
                                     if (outBytes.Length < needBytesMic) outBytes = new byte[needBytesMic];
                                     float sGain = Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain;
-                                    bool suppressLocalMic = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) && (HasRemotePhoneClients || activeNonBuiltInSlotCount > 0);
-                                    float localMicScale = suppressLocalMic ? 0.0f : (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) ? 0.35f : 1.0f);
+                                    bool suppressLocalMic = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot);
+                                    float localMicScale = suppressLocalMic ? 0.0f : 1.0f;
                                     float mg = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScale;
                                     int mOff = 0;
                                     for (int i = 0; i < nm; i++)
@@ -2158,8 +2185,8 @@ namespace MultiHeadphone
                                 micLocked = true;
                             }
                             micStepPlay = micRateRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (micTarget - micReadPos) / (micRb.SampleRate * 0.4))));
-                            bool suppressLocalMicPlay = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) && (HasRemotePhoneClients || activeNonBuiltInSlotCount > 0);
-                            float localMicScalePlay = suppressLocalMicPlay ? 0.0f : (MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot) ? 0.35f : 1.0f);
+                            bool suppressLocalMicPlay = MicEchoCancelEnabled && IsLikelyBuiltInSpeaker(slot);
+                            float localMicScalePlay = suppressLocalMicPlay ? 0.0f : 1.0f;
                             micGainPlay = Math.Max(0f, Math.Min(1.5f, MicGain)) * localMicScalePlay;
                         }
                         else
@@ -2171,15 +2198,15 @@ namespace MultiHeadphone
                         if (phoneMicActiveNow)
                         {
                             double pRatio = (double)pMicRb.SampleRate / outRate;
-                            double pTarget = pMicRb.EstimatedWritePositionNow + (padding * pRatio) - (pMicRb.SampleRate * 0.035);
+                            double pTarget = pMicRb.WritePosition - (pMicRb.SampleRate * 0.095);
                             double pMax = pMicRb.WritePosition - (avail * pRatio) - 16.0;
                             if (pTarget > pMax) pTarget = pMax;
-                            if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.075)
+                            if (!phoneMicLocked || Math.Abs(pTarget - phoneMicReadPos) > pMicRb.SampleRate * 0.180)
                             {
                                 phoneMicReadPos = pTarget;
                                 phoneMicLocked = true;
                             }
-                            phoneMicStepPlay = pRatio * (1.0 + Math.Max(-0.004, Math.Min(0.004, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.4))));
+                            phoneMicStepPlay = pRatio * (1.0 + Math.Max(-0.003, Math.Min(0.003, (pTarget - phoneMicReadPos) / (pMicRb.SampleRate * 0.5))));
                         }
                         else
                         {
@@ -2345,6 +2372,11 @@ namespace MultiHeadphone
             }
             finally
             {
+                if (string.Equals(slot.DeviceId, activeCaptureDeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    renderLoopOnCapDev = false;
+                    RefreshCapturePhoneMicFlag();
+                }
                 if (audioEvent != null) audioEvent.Close();
                 if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
                 if (render != null) Marshal.ReleaseComObject(render);
