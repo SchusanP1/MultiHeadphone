@@ -2,6 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace MultiHeadphone
@@ -28,6 +31,8 @@ namespace MultiHeadphone
         Label noteLbl;
         System.Windows.Forms.Timer refreshTimer;
         bool suppressEvents;
+        string lastAdapterSig = "";
+        string activeIp = "";
 
         sealed class AdapterChoice
         {
@@ -56,10 +61,17 @@ namespace MultiHeadphone
             BuildLayout();
             PopulateAdapters();
             RefreshClients();
+            UpdateFirewallButtonState();
+
+            NetworkChange.NetworkAddressChanged += OnNetworkChanged;
 
             refreshTimer = new System.Windows.Forms.Timer();
             refreshTimer.Interval = 1000;
-            refreshTimer.Tick += delegate { RefreshClients(); };
+            refreshTimer.Tick += delegate
+            {
+                CheckNetworkChanged();
+                RefreshClients();
+            };
             refreshTimer.Start();
         }
 
@@ -225,9 +237,9 @@ namespace MultiHeadphone
             bufCombo.Bounds = new Rectangle(pad + 132, 520, innerW - 132, 28);
             bufCombo.Items.AddRange(new object[]
             {
-                "120 ms (Fast LAN)",
-                "160 ms (Balanced)",
-                "220 ms (Crowded Event)"
+                "140 ms (Fast LAN)",
+                "200 ms (Balanced / iPhone)",
+                "280 ms (Crowded Event)"
             });
 
             // Phone Sync Offset
@@ -255,8 +267,8 @@ namespace MultiHeadphone
             eqCombo.SelectedIndex = eqIdx;
 
             int curBuf = server.TargetBufferMs;
-            if (curBuf <= 130) bufCombo.SelectedIndex = 0;
-            else if (curBuf >= 200) bufCombo.SelectedIndex = 2;
+            if (curBuf <= 155) bufCombo.SelectedIndex = 0;
+            else if (curBuf >= 240) bufCombo.SelectedIndex = 2;
             else bufCombo.SelectedIndex = 1;
 
             int curOff = Math.Max(-200, Math.Min(200, server.SyncOffsetMs));
@@ -275,9 +287,9 @@ namespace MultiHeadphone
             bufCombo.SelectedIndexChanged += delegate
             {
                 if (suppressEvents) return;
-                int b = 160;
-                if (bufCombo.SelectedIndex == 0) b = 120;
-                else if (bufCombo.SelectedIndex == 2) b = 220;
+                int b = 200;
+                if (bufCombo.SelectedIndex == 0) b = 140;
+                else if (bufCombo.SelectedIndex == 2) b = 280;
                 server.TargetBufferMs = b;
                 server.BroadcastConfigUpdate();
                 if (settingsChanged != null) settingsChanged();
@@ -306,11 +318,13 @@ namespace MultiHeadphone
                 string err;
                 if (PhoneStreamServer.TryAddFirewallRule(server.Port, out err))
                 {
+                    SetFirewallAllowedUi(true);
                     noteLbl.ForeColor = Theme.Good;
-                    noteLbl.Text = "Firewall rule added for TCP port " + server.Port + " (all routers/subnets allowed).";
+                    noteLbl.Text = "Firewall allowed for TCP port " + server.Port + " (all routers/subnets).";
                 }
                 else
                 {
+                    UpdateFirewallButtonState();
                     noteLbl.ForeColor = Theme.Warn;
                     noteLbl.Text = "Firewall setup canceled or failed: " + (err ?? "unknown");
                 }
@@ -335,24 +349,71 @@ namespace MultiHeadphone
             });
         }
 
+        void OnNetworkChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(delegate { CheckNetworkChanged(); }));
+            }
+            catch { }
+        }
+
+        void CheckNetworkChanged()
+        {
+            if (IsDisposed) return;
+            List<KeyValuePair<string, string>> ips = PhoneStreamServer.GetLocalIPv4Addresses();
+            string sig = BuildAdapterSig(ips);
+            if (!string.Equals(sig, lastAdapterSig, StringComparison.Ordinal))
+            {
+                PopulateAdaptersFromList(ips, sig);
+                noteLbl.ForeColor = Theme.Good;
+                noteLbl.Text = "Wi-Fi changed - QR code updated automatically!";
+            }
+        }
+
+        static string BuildAdapterSig(List<KeyValuePair<string, string>> ips)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kv in ips)
+                sb.Append(kv.Key).Append('|').Append(kv.Value).Append(';');
+            return sb.ToString();
+        }
+
         void PopulateAdapters()
         {
-            adapterCombo.Items.Clear();
             List<KeyValuePair<string, string>> ips = PhoneStreamServer.GetLocalIPv4Addresses();
+            PopulateAdaptersFromList(ips, BuildAdapterSig(ips));
+        }
+
+        void PopulateAdaptersFromList(List<KeyValuePair<string, string>> ips, string sig)
+        {
+            lastAdapterSig = sig;
+            suppressEvents = true;
+            adapterCombo.Items.Clear();
+            int keepIdx = -1;
             foreach (KeyValuePair<string, string> kv in ips)
             {
                 AdapterChoice ac = new AdapterChoice();
                 ac.Label = kv.Key;
                 ac.Ip = kv.Value;
-                adapterCombo.Items.Add(ac);
+                int idx = adapterCombo.Items.Add(ac);
+                if (!string.IsNullOrEmpty(activeIp) && string.Equals(ac.Ip, activeIp, StringComparison.Ordinal))
+                    keepIdx = idx;
             }
-            if (adapterCombo.Items.Count > 0) adapterCombo.SelectedIndex = 0;
+            suppressEvents = false;
+            if (adapterCombo.Items.Count > 0)
+            {
+                adapterCombo.SelectedIndex = (keepIdx >= 0) ? keepIdx : 0;
+                UpdateQr();
+            }
         }
 
         void UpdateQr()
         {
             AdapterChoice ac = adapterCombo.SelectedItem as AdapterChoice;
             if (ac == null) return;
+            activeIp = ac.Ip;
             string url = "http://" + ac.Ip + ":" + server.Port;
             urlLbl.Text = url;
             try
@@ -366,6 +427,51 @@ namespace MultiHeadphone
                 noteLbl.ForeColor = Theme.Warn;
                 noteLbl.Text = "QR error: " + ex.Message;
             }
+        }
+
+        void UpdateFirewallButtonState()
+        {
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                bool allowed = PhoneStreamServer.IsFirewallRuleAllowed(server.Port);
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (!IsDisposed) SetFirewallAllowedUi(allowed);
+                        }));
+                    }
+                    catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void SetFirewallAllowedUi(bool allowed)
+        {
+            if (firewallBtn == null || IsDisposed) return;
+            if (allowed)
+            {
+                firewallBtn.Text = "Firewall Allowed \u2713";
+                firewallBtn.FillColor = Theme.TestActiveBg;
+                firewallBtn.HoverColor = Theme.Good;
+                firewallBtn.TextColor = Color.White;
+                firewallBtn.BorderColor = Color.Transparent;
+                firewallBtn.TextStyle = FontStyle.Bold;
+            }
+            else
+            {
+                firewallBtn.Text = "Allow Firewall (Admin)";
+                firewallBtn.FillColor = Theme.InputBg;
+                firewallBtn.HoverColor = Theme.InputHover;
+                firewallBtn.TextColor = Theme.Text;
+                firewallBtn.BorderColor = Theme.CardBorder;
+                firewallBtn.TextStyle = FontStyle.Regular;
+            }
+            firewallBtn.Invalidate();
         }
 
         public void RefreshClients()
@@ -405,6 +511,7 @@ namespace MultiHeadphone
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
             if (refreshTimer != null)
             {
                 refreshTimer.Stop();

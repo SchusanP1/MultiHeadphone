@@ -424,9 +424,9 @@ namespace MultiHeadphone
             detected = new bool[n];
             err = null;
 
-            const double liveChirpSec = 0.050;
-            const int rounds = 2;
-            float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, f0, f1);
+            const double liveChirpSec = 0.065;
+            const int rounds = 3;
+            float[] chirp48k = BuildLogChirp(Sr, liveChirpSec, f0, f1, 0.30);
 
             Thread micThread = null;
             List<float> micSamples = new List<float>(Sr * 4);
@@ -479,7 +479,7 @@ namespace MultiHeadphone
                         emitTicks[i, r] = tick;
                         emitPadSec[i, r] = activeSlots[i].LiveChirpEmitPaddingSec;
 
-                        Thread.Sleep(430);
+                        Thread.Sleep(520);
                         activeSlots[i].LiveChirpActive = false;
                     }
                 }
@@ -501,7 +501,7 @@ namespace MultiHeadphone
                 }
 
                 float[] recFull = BiquadHighPass2(micSamples.ToArray(), micRate, hpfHz);
-                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, liveChirpSec, f0, f1), micRate, hpfHz);
+                float[] refChirp = BiquadHighPass2(BuildLogChirp(micRate, liveChirpSec, f0, f1, 0.30), micRate, hpfHz);
                 double refEnergy = 0;
                 for (int j = 0; j < refChirp.Length; j++) refEnergy += refChirp[j] * refChirp[j];
 
@@ -517,16 +517,16 @@ namespace MultiHeadphone
                         double emitSec = (double)(emitTicks[i, r] - micStartTick) / Stopwatch.Frequency + emitPadSec[i, r];
                         double nominalIdx = emitSec * micRate;
                         int sStart = Math.Max(0, (int)Math.Floor(nominalIdx + micRate * 0.004));
-                        int sEnd = Math.Min(recFull.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + micRate * 0.420));
+                        int sEnd = Math.Min(recFull.Length - refChirp.Length - 1, (int)Math.Ceiling(nominalIdx + micRate * 0.500));
                         if (sEnd <= sStart) continue;
 
-                        int bestIdx;
+                        double refinedIdx;
                         double snr;
                         double ncc;
-                        if (FindChirpPeak(recFull, refChirp, refEnergy, sStart, sEnd, micRate, out bestIdx, out snr, out ncc)
+                        if (FindChirpPeakRefined(recFull, refChirp, refEnergy, sStart, sEnd, micRate, out refinedIdx, out snr, out ncc)
                             && ((ncc >= 0.13 && snr >= 1.55) || (ncc >= 0.095 && snr >= 1.9)))
                         {
-                            double lag = (bestIdx - nominalIdx) * (1000.0 / micRate);
+                            double lag = (refinedIdx - nominalIdx) * (1000.0 / micRate);
                             lags.Add(lag);
                             double score = ncc * snr;
                             if (score > bestSingleScore) { bestSingleScore = score; bestSingleLag = lag; }
@@ -535,9 +535,22 @@ namespace MultiHeadphone
 
                     if (lags.Count == 0) continue;
 
-                    if (lags.Count >= 2 && Math.Abs(lags[1] - lags[0]) <= 28.0)
+                    lags.Sort();
+                    List<double> bestCluster = new List<double>();
+                    for (int a = 0; a < lags.Count; a++)
                     {
-                        medianLagMs[i] = (lags[0] + lags[1]) * 0.5;
+                        List<double> cur = new List<double>();
+                        for (int b = 0; b < lags.Count; b++)
+                        {
+                            if (Math.Abs(lags[b] - lags[a]) <= 22.0) cur.Add(lags[b]);
+                        }
+                        if (cur.Count > bestCluster.Count) bestCluster = cur;
+                    }
+
+                    if (bestCluster.Count >= 2)
+                    {
+                        bestCluster.Sort();
+                        medianLagMs[i] = bestCluster[bestCluster.Count / 2];
                         detected[i] = true;
                     }
                     else if (bestSingleScore >= 0.28)
@@ -799,6 +812,43 @@ namespace MultiHeadphone
             return FindChirpPeak(rec, refChirp, refEnergy, start, end, CorrRate, out bestIdx, out snr, out bestNcc);
         }
 
+        static double ComputeNccAt(float[] rec, float[] refChirp, double refEnergy, int pos)
+        {
+            double dot = 0;
+            double winEnergy = 0;
+            for (int j = 0; j < refChirp.Length; j++)
+            {
+                float s = rec[pos + j];
+                dot += s * refChirp[j];
+                winEnergy += s * s;
+            }
+            double denom = Math.Sqrt(winEnergy * refEnergy + 1e-12);
+            return Math.Abs(dot) / denom;
+        }
+
+        static bool FindChirpPeakRefined(float[] rec, float[] refChirp, double refEnergy, int start, int end, int sampleRate,
+            out double refinedIdx, out double snr, out double bestNcc)
+        {
+            int bestIdx;
+            bool ok = FindChirpPeak(rec, refChirp, refEnergy, start, end, sampleRate, out bestIdx, out snr, out bestNcc);
+            refinedIdx = bestIdx;
+            if (ok && bestIdx > start && bestIdx < end)
+            {
+                double yL = ComputeNccAt(rec, refChirp, refEnergy, bestIdx - 1);
+                double yC = bestNcc;
+                double yR = ComputeNccAt(rec, refChirp, refEnergy, bestIdx + 1);
+                double denom = 2.0 * (yL - 2.0 * yC + yR);
+                if (Math.Abs(denom) > 1e-12)
+                {
+                    double delta = (yL - yR) / denom;
+                    if (delta < -0.5) delta = -0.5;
+                    else if (delta > 0.5) delta = 0.5;
+                    refinedIdx = bestIdx + delta;
+                }
+            }
+            return ok;
+        }
+
         static bool FindChirpPeak(float[] rec, float[] refChirp, double refEnergy, int start, int end, int sampleRate,
             out int bestIdx, out double snr, out double bestNcc)
         {
@@ -864,6 +914,11 @@ namespace MultiHeadphone
 
         static float[] BuildLogChirp(int sr, double sec, double f0, double f1)
         {
+            return BuildLogChirp(sr, sec, f0, f1, 0.16);
+        }
+
+        static float[] BuildLogChirp(int sr, double sec, double f0, double f1, double amp)
+        {
             int len = (int)(sr * sec);
             float[] arr = new float[len];
             double k = Math.Pow(f1 / f0, 1.0 / sec);
@@ -873,7 +928,7 @@ namespace MultiHeadphone
                 double t = (double)i / sr;
                 double phase = 2.0 * Math.PI * f0 * (Math.Pow(k, t) - 1.0) / lnK;
                 double win = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (len - 1)));
-                arr[i] = (float)(0.16 * win * Math.Sin(phase));
+                arr[i] = (float)(amp * win * Math.Sin(phase));
             }
             return arr;
         }

@@ -1,4 +1,4 @@
-// MultiHeadphone - Main window, system tray background mode, and settings persistence.
+// MultiHeadphone - Widescreen desktop studio UI, system tray background mode, QR phone sync, and settings persistence (C# 5 compatible).
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -21,7 +21,8 @@ namespace MultiHeadphone
     internal sealed class MainForm : Form
     {
         const int Pad = 18;
-        const int InnerW = 436;
+        const int LeftColW = 396;
+        const int HeaderH = 54;
         const int MaxSlots = 4;
         const string StartupRunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string StartupRunName = "MultiHeadphone";
@@ -32,40 +33,55 @@ namespace MultiHeadphone
         readonly List<AudioDeviceInfo> captureDevices = new List<AudioDeviceInfo>();
         readonly List<OutputSlotConfig> slots = new List<OutputSlotConfig>();
 
-        // Top controls
-        Label btNoticeLbl;
+        // Header bar
+        Panel headerBar;
+        Label brandLbl;
+        Label versionLbl;
+        ActionButton updateBtn;
+        Label statusDot;
+        Label statusText;
+        ActionButton phonesBtn;
+        ActionButton quitBtn;
+        UpdateCheckResult pendingUpdate;
+
+        // Left column cards
+        RoundedCard srcCard;
         Label srcHdrLbl;
-        Label outHdrLbl;
-        ComboBox sourceCombo;
         CheckBox showAllChk;
+        ComboBox sourceCombo;
         ActionButton refreshBtn;
         Label mixerLbl;
         ComboBox mixerCombo;
         CheckBox boostChk;
 
+        RoundedCard micCard;
+        Label micHdrLbl;
+        CheckBox micEchoChk;
         ActionButton micToggleBtn;
         ComboBox micCombo;
+        Label micVolLbl;
         DarkSlider micVolSlider;
         Label micVolVal;
 
+        RoundedCard outCard;
+        Label outHdrLbl;
+        CheckBox linkVolumesChk;
         Panel dropdownsPanel;
         ActionButton addDeviceBtn;
-        CheckBox linkVolumesChk;
-
         ActionButton testBtn;
         ActionButton syncBtn;
-        ActionButton phonesBtn;
         ActionButton shareBtn;
-        PhoneQrDialog qrDialog;
-
-        Panel cardsPanel;
         CheckBox launchAtStartupChk;
         CheckBox autoSyncBgChk;
-        Label statusDot;
-        Label statusText;
-        Label versionLbl;
-        ActionButton quitBtn;
+
+        // Right column
+        Label cardsHdrLbl;
+        Label btNoticeLbl;
+        Panel cardsPanel;
+        PhoneQrDialog qrDialog;
+
         bool isAutoSyncing;
+        bool anyBluetoothSelected;
 
         // Tray icon & taskbar virtual-device watcher
         NotifyIcon tray;
@@ -106,10 +122,11 @@ namespace MultiHeadphone
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
             Font = Theme.Font(9.5f, FontStyle.Regular);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimumSize = new Size(860, 560);
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(InnerW + Pad * 2, 690);
+            ClientSize = new Size(940, 620);
             DoubleBuffered = true;
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -177,6 +194,66 @@ namespace MultiHeadphone
             saveTimer = new System.Windows.Forms.Timer();
             saveTimer.Interval = 400;
             saveTimer.Tick += delegate { saveTimer.Stop(); WriteSettingsToDisk(); };
+
+            Shown += delegate { BeginUpdateCheck(); };
+        }
+
+        void BeginUpdateCheck()
+        {
+            AppUpdater.CheckForUpdateAsync(delegate(UpdateCheckResult res)
+            {
+                if (IsDisposed || !IsHandleCreated || res == null || !res.UpdateAvailable) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (IsDisposed) return;
+                        pendingUpdate = res;
+                        updateBtn.Text = "Update v" + res.RemoteVersion;
+                        updateBtn.Visible = true;
+                        LayoutHeader();
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        void PerformAppUpdate()
+        {
+            if (pendingUpdate == null || !pendingUpdate.UpdateAvailable) return;
+            updateBtn.Enabled = false;
+            updateBtn.Text = "Updating...";
+            SetStatus(Theme.Accent, "Downloading MultiHeadphone v" + pendingUpdate.RemoteVersion + "...");
+
+            string url = pendingUpdate.DownloadUrl;
+            System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
+            {
+                string err;
+                bool ok = AppUpdater.DownloadAndApplyUpdate(url, out err);
+                if (!IsDisposed)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (ok)
+                            {
+                                SetStatus(Theme.Good, "Update downloaded! Restarting...");
+                                QuitApp();
+                            }
+                            else
+                            {
+                                updateBtn.Enabled = true;
+                                updateBtn.Text = "Update v" + pendingUpdate.RemoteVersion;
+                                SetStatus(Theme.Warn, err ?? "Update failed.");
+                            }
+                        }));
+                    }
+                    catch { }
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
         }
 
         void SaveSettings()
@@ -240,7 +317,6 @@ namespace MultiHeadphone
         {
             if (engine.IsTesting || isAutoSyncing) return;
 
-            // Every ~1.2s (2 ticks), auto-detect newly connected/disconnected Bluetooth, AUX, or USB audio devices
             pollTickCount++;
             if (pollTickCount % 2 == 0)
             {
@@ -266,13 +342,11 @@ namespace MultiHeadphone
 
             if (isVirtual && !engine.IsSharing)
             {
-                // User picked "MultiHeadphone" from the Windows taskbar speaker list -> auto-start streaming!
                 switchedToVirtual = false;
                 RestartSharing();
             }
             else if (wasVirtual && !isVirtual && engine.IsSharing)
             {
-                // User switched taskbar speaker back to a real speaker -> auto-stop streaming!
                 switchedToVirtual = false;
                 engine.Stop();
                 SetStatus(Theme.Muted, "Ready");
@@ -291,7 +365,6 @@ namespace MultiHeadphone
                 string curSig = sig.ToString();
                 if (curSig != lastDeviceListSignature)
                 {
-                    // Don't rebuild while user is holding a mouse button (dragging a slider) or a dropdown is open
                     if (Control.MouseButtons != MouseButtons.None) return;
                     foreach (Control c in dropdownsPanel.Controls)
                     {
@@ -329,29 +402,108 @@ namespace MultiHeadphone
 
         void BuildUI()
         {
-            // Bluetooth notice banner at the very top (only visible when a Bluetooth device is selected)
-            btNoticeLbl = new Label();
-            btNoticeLbl.Text = "Bluetooth may not sync properly";
-            btNoticeLbl.TextAlign = ContentAlignment.MiddleCenter;
-            btNoticeLbl.AutoSize = false;
-            btNoticeLbl.ForeColor = Theme.Warn;
-            btNoticeLbl.BackColor = Theme.WarnBg;
-            btNoticeLbl.BorderStyle = BorderStyle.FixedSingle;
-            btNoticeLbl.Font = Theme.Font(8.75f, FontStyle.Bold);
-            btNoticeLbl.Bounds = new Rectangle(Pad, 10, InnerW, 24);
-            btNoticeLbl.Visible = false;
+            // TOP HEADER BAR
+            headerBar = new Panel();
+            headerBar.BackColor = Theme.Card;
+            headerBar.Bounds = new Rectangle(0, 0, ClientSize.Width, HeaderH);
+            headerBar.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (Pen p = new Pen(Theme.CardBorder, 1f))
+                    pe.Graphics.DrawLine(p, 0, headerBar.Height - 1, headerBar.Width, headerBar.Height - 1);
+            };
 
-            // AUDIO SOURCE header
-            srcHdrLbl = MakeSectionLabel("AUDIO SOURCE", Pad, 14);
+            brandLbl = new Label();
+            brandLbl.Text = "MultiHeadphone";
+            brandLbl.AutoSize = true;
+            brandLbl.ForeColor = Theme.Text;
+            brandLbl.BackColor = Theme.Card;
+            brandLbl.Font = Theme.Font(13.5f, FontStyle.Bold);
+            brandLbl.Location = new Point(Pad, 13);
+
+            versionLbl = new Label();
+            versionLbl.Text = "v" + AppUpdater.CurrentVersion;
+            versionLbl.AutoSize = true;
+            versionLbl.ForeColor = Theme.Muted;
+            versionLbl.BackColor = Theme.Card;
+            versionLbl.Font = Theme.Font(8.5f, FontStyle.Regular);
+            versionLbl.Location = new Point(170, 20);
+
+            updateBtn = new ActionButton();
+            updateBtn.Text = "Update";
+            updateBtn.FillColor = Theme.TestActiveBg;
+            updateBtn.HoverColor = Theme.Good;
+            updateBtn.TextColor = Color.White;
+            updateBtn.BorderColor = Color.Transparent;
+            updateBtn.Radius = 4;
+            updateBtn.FontSize = 8.5f;
+            updateBtn.TextStyle = FontStyle.Bold;
+            updateBtn.Size = new Size(106, 26);
+            updateBtn.Visible = false;
+            updateBtn.Click += delegate { PerformAppUpdate(); };
+
+            statusDot = new Label();
+            statusDot.Text = "\u25CF";
+            statusDot.AutoSize = true;
+            statusDot.ForeColor = Theme.Muted;
+            statusDot.BackColor = Theme.Card;
+            statusDot.Font = Theme.Font(9f, FontStyle.Regular);
+
+            statusText = new Label();
+            statusText.Text = "Ready";
+            statusText.AutoSize = false;
+            statusText.AutoEllipsis = true;
+            statusText.TextAlign = ContentAlignment.MiddleRight;
+            statusText.ForeColor = Theme.Muted;
+            statusText.BackColor = Theme.Card;
+            statusText.Font = Theme.Font(8.75f, FontStyle.Regular);
+
+            phonesBtn = new ActionButton();
+            phonesBtn.Text = "QR Phones (0)";
+            phonesBtn.FillColor = Theme.InputBg;
+            phonesBtn.HoverColor = Theme.InputHover;
+            phonesBtn.TextColor = Theme.Good;
+            phonesBtn.BorderColor = Theme.CardBorder;
+            phonesBtn.Radius = 4;
+            phonesBtn.FontSize = 9.0f;
+            phonesBtn.TextStyle = FontStyle.Bold;
+            phonesBtn.Size = new Size(134, 28);
+            phonesBtn.Click += delegate { ShowQrDialog(); };
+
+            quitBtn = new ActionButton();
+            quitBtn.Text = "Quit";
+            quitBtn.FillColor = Theme.InputBg;
+            quitBtn.HoverColor = Theme.StopBg;
+            quitBtn.TextColor = Theme.Text;
+            quitBtn.BorderColor = Theme.CardBorder;
+            quitBtn.Radius = 4;
+            quitBtn.FontSize = 8.75f;
+            quitBtn.Size = new Size(58, 28);
+            quitBtn.Click += delegate { QuitApp(); };
+
+            headerBar.Controls.AddRange(new Control[]
+            {
+                brandLbl, versionLbl, updateBtn, statusDot, statusText, phonesBtn, quitBtn
+            });
+
+            // LEFT CARD 1: AUDIO SOURCE & VOLUME MIXER
+            srcCard = new RoundedCard();
+            srcHdrLbl = new Label();
+            srcHdrLbl.Text = "AUDIO SOURCE";
+            srcHdrLbl.AutoSize = true;
+            srcHdrLbl.ForeColor = Theme.Muted;
+            srcHdrLbl.BackColor = Theme.Card;
+            srcHdrLbl.Font = Theme.Font(8.25f, FontStyle.Bold);
+            srcHdrLbl.Location = new Point(14, 12);
+
             showAllChk = new CheckBox();
             showAllChk.Text = "Show all";
             showAllChk.AutoSize = true;
             showAllChk.ForeColor = Theme.Text;
-            showAllChk.BackColor = Theme.Bg;
-            showAllChk.Location = new Point(Pad + InnerW - 76, 12);
+            showAllChk.BackColor = Theme.Card;
+            showAllChk.Location = new Point(LeftColW - 86, 10);
             showAllChk.CheckedChanged += delegate { PopulateSources(); };
 
-            sourceCombo = MakeDarkCombo(Pad, 38, InnerW - 44);
+            sourceCombo = MakeDarkCombo(14, 36, LeftColW - 64);
             sourceCombo.SelectedIndexChanged += delegate
             {
                 if (!suppressEvents)
@@ -367,21 +519,20 @@ namespace MultiHeadphone
             refreshBtn.HoverColor = Theme.InputHover;
             refreshBtn.TextColor = Theme.Text;
             refreshBtn.BorderColor = Theme.CardBorder;
-            refreshBtn.Radius = 2;
+            refreshBtn.Radius = 3;
             refreshBtn.FontSize = 11f;
-            refreshBtn.Bounds = new Rectangle(Pad + InnerW - 34, 37, 34, 28);
+            refreshBtn.Bounds = new Rectangle(LeftColW - 44, 35, 30, 28);
             refreshBtn.Click += delegate { RefreshDeviceLists(); };
 
-            // VOLUME MIXER row
             mixerLbl = new Label();
-            mixerLbl.Text = "Volume Mixer";
+            mixerLbl.Text = "Mixer";
             mixerLbl.AutoSize = true;
-            mixerLbl.ForeColor = Theme.Text;
-            mixerLbl.BackColor = Theme.Bg;
+            mixerLbl.ForeColor = Theme.Muted;
+            mixerLbl.BackColor = Theme.Card;
             mixerLbl.Font = Theme.Font(8.75f, FontStyle.Bold);
-            mixerLbl.Location = new Point(Pad, 79);
+            mixerLbl.Location = new Point(14, 80);
 
-            mixerCombo = MakeDarkCombo(Pad + 102, 74, InnerW - 224);
+            mixerCombo = MakeDarkCombo(64, 75, LeftColW - 188);
             mixerCombo.Items.AddRange(new object[]
             {
                 "Normal",
@@ -396,31 +547,58 @@ namespace MultiHeadphone
             };
 
             boostChk = new CheckBox();
-            boostChk.Text = "Volume Booster";
+            boostChk.Text = "Vol Booster";
             boostChk.AutoSize = true;
             boostChk.ForeColor = Theme.Text;
-            boostChk.BackColor = Theme.Bg;
-            boostChk.Location = new Point(Pad + InnerW - 114, 78);
+            boostChk.BackColor = Theme.Card;
+            boostChk.Location = new Point(LeftColW - 116, 79);
             boostChk.CheckedChanged += delegate
             {
                 engine.VolumeBoosterEnabled = boostChk.Checked;
                 if (!suppressEvents) SaveSettings();
             };
 
-            // LIVE MIC RELAY row right above OUTPUT DEVICES
+            srcCard.Controls.AddRange(new Control[]
+            {
+                srcHdrLbl, showAllChk, sourceCombo, refreshBtn, mixerLbl, mixerCombo, boostChk
+            });
+
+            // LEFT CARD 2: LIVE MIC BROADCAST & INBUILT ECHO CANCELLER
+            micCard = new RoundedCard();
+            micHdrLbl = new Label();
+            micHdrLbl.Text = "LIVE MIC BROADCAST";
+            micHdrLbl.AutoSize = true;
+            micHdrLbl.ForeColor = Theme.Muted;
+            micHdrLbl.BackColor = Theme.Card;
+            micHdrLbl.Font = Theme.Font(8.25f, FontStyle.Bold);
+            micHdrLbl.Location = new Point(14, 12);
+
+            micEchoChk = new CheckBox();
+            micEchoChk.Text = "Echo Cancel";
+            micEchoChk.AutoSize = true;
+            micEchoChk.ForeColor = Theme.Text;
+            micEchoChk.BackColor = Theme.Card;
+            micEchoChk.Checked = true;
+            micEchoChk.Location = new Point(LeftColW - 104, 10);
+            micEchoChk.CheckedChanged += delegate
+            {
+                engine.MicEchoCancelEnabled = micEchoChk.Checked;
+                if (!suppressEvents) SaveSettings();
+            };
+
             micToggleBtn = new ActionButton();
             micToggleBtn.Text = "Mic: OFF";
             micToggleBtn.FillColor = Theme.InputBg;
             micToggleBtn.HoverColor = Theme.InputHover;
             micToggleBtn.TextColor = Theme.Text;
             micToggleBtn.BorderColor = Theme.CardBorder;
-            micToggleBtn.Radius = 2;
+            micToggleBtn.Radius = 3;
             micToggleBtn.FontSize = 8.75f;
             micToggleBtn.TextStyle = FontStyle.Bold;
-            micToggleBtn.Bounds = new Rectangle(Pad, 110, 96, 28);
+            micToggleBtn.Bounds = new Rectangle(14, 38, 86, 28);
             micToggleBtn.Click += delegate { ToggleMicRelay(); };
 
-            micCombo = MakeDarkCombo(Pad + 102, 110, InnerW - 220);
+            micCombo = MakeDarkCombo(106, 38, LeftColW - 120);
             micCombo.SelectedIndexChanged += delegate
             {
                 if (suppressEvents) return;
@@ -431,11 +609,19 @@ namespace MultiHeadphone
                 }
             };
 
+            micVolLbl = new Label();
+            micVolLbl.Text = "Mic Gain";
+            micVolLbl.AutoSize = true;
+            micVolLbl.ForeColor = Theme.Muted;
+            micVolLbl.BackColor = Theme.Card;
+            micVolLbl.Font = Theme.Font(8.5f, FontStyle.Regular);
+            micVolLbl.Location = new Point(14, 74);
+
             micVolSlider = new DarkSlider();
             micVolSlider.Minimum = 0;
             micVolSlider.Maximum = 150;
             micVolSlider.Value = 100;
-            micVolSlider.Bounds = new Rectangle(Pad + InnerW - 112, 113, 72, 22);
+            micVolSlider.Bounds = new Rectangle(82, 72, LeftColW - 134, 22);
             micVolSlider.ValueChanged += delegate
             {
                 engine.MicGain = micVolSlider.Value / 100f;
@@ -446,18 +632,38 @@ namespace MultiHeadphone
             micVolVal = new Label();
             micVolVal.Text = "100%";
             micVolVal.TextAlign = ContentAlignment.MiddleRight;
-            micVolVal.ForeColor = Theme.Muted;
-            micVolVal.BackColor = Theme.Bg;
-            micVolVal.Font = Theme.Font(8.25f, FontStyle.Regular);
-            micVolVal.Bounds = new Rectangle(Pad + InnerW - 38, 113, 38, 20);
+            micVolVal.ForeColor = Theme.Text;
+            micVolVal.BackColor = Theme.Card;
+            micVolVal.Font = Theme.Font(8.5f, FontStyle.Regular);
+            micVolVal.Bounds = new Rectangle(LeftColW - 48, 72, 34, 20);
 
-            // OUTPUT DEVICES header
-            outHdrLbl = MakeSectionLabel("OUTPUT DEVICES", Pad, 150);
+            micCard.Controls.AddRange(new Control[]
+            {
+                micHdrLbl, micEchoChk, micToggleBtn, micCombo, micVolLbl, micVolSlider, micVolVal
+            });
+
+            // LEFT CARD 3: OUTPUT DEVICES & CONTROLS
+            outCard = new RoundedCard();
+            outHdrLbl = new Label();
+            outHdrLbl.Text = "OUTPUT DEVICES";
+            outHdrLbl.AutoSize = true;
+            outHdrLbl.ForeColor = Theme.Muted;
+            outHdrLbl.BackColor = Theme.Card;
+            outHdrLbl.Font = Theme.Font(8.25f, FontStyle.Bold);
+            outHdrLbl.Location = new Point(14, 12);
+
+            linkVolumesChk = new CheckBox();
+            linkVolumesChk.Text = "Link volumes";
+            linkVolumesChk.AutoSize = true;
+            linkVolumesChk.ForeColor = Theme.Text;
+            linkVolumesChk.BackColor = Theme.Card;
+            linkVolumesChk.Location = new Point(LeftColW - 108, 10);
+            linkVolumesChk.CheckedChanged += delegate { if (!suppressEvents) SaveSettings(); };
 
             dropdownsPanel = new Panel();
-            dropdownsPanel.BackColor = Theme.Bg;
-            dropdownsPanel.Location = new Point(Pad, 174);
-            dropdownsPanel.Width = InnerW;
+            dropdownsPanel.BackColor = Theme.Card;
+            dropdownsPanel.Location = new Point(14, 36);
+            dropdownsPanel.Width = LeftColW - 28;
 
             addDeviceBtn = new ActionButton();
             addDeviceBtn.Text = "+ Add device";
@@ -466,8 +672,7 @@ namespace MultiHeadphone
             addDeviceBtn.TextColor = Theme.Text;
             addDeviceBtn.BorderColor = Theme.CardBorder;
             addDeviceBtn.FontSize = 8.75f;
-            addDeviceBtn.TextStyle = FontStyle.Regular;
-            addDeviceBtn.Radius = 2;
+            addDeviceBtn.Radius = 3;
             addDeviceBtn.Size = new Size(106, 28);
             addDeviceBtn.Click += delegate
             {
@@ -479,6 +684,8 @@ namespace MultiHeadphone
                     {
                         s.DeviceId = pick.Id;
                         s.DeviceName = pick.Name;
+                        s.PreferredDeviceId = pick.Id;
+                        s.PreferredDeviceName = pick.Name;
                         s.IsBluetooth = pick.IsBluetooth;
                     }
                     else
@@ -490,29 +697,22 @@ namespace MultiHeadphone
                     RebuildOutputControls();
                     SaveSettings();
                     if (pick == null)
-                        SetStatus(Theme.Warn, "Added slot — connect another audio device and click Refresh.");
+                        SetStatus(Theme.Warn, "Added slot - connect another audio device and click Refresh.");
                     if (engine.IsSharing) RestartSharing();
                     else if (engine.IsTesting) engine.StartSyncTest(slots);
                 }
             };
 
-            linkVolumesChk = new CheckBox();
-            linkVolumesChk.Text = "Link volumes";
-            linkVolumesChk.AutoSize = true;
-            linkVolumesChk.ForeColor = Theme.Text;
-            linkVolumesChk.BackColor = Theme.Bg;
-            linkVolumesChk.CheckedChanged += delegate { if (!suppressEvents) SaveSettings(); };
-
-            // TEST, SYNC AUDIO & QR PHONES side-by-side right above Share Audio (InnerW = 436)
+            int halfBtn = (LeftColW - 36) / 2;
             testBtn = new ActionButton();
             testBtn.Text = "Test";
             testBtn.FillColor = Theme.InputBg;
             testBtn.HoverColor = Theme.InputHover;
             testBtn.TextColor = Theme.Text;
             testBtn.BorderColor = Theme.CardBorder;
-            testBtn.Radius = 2;
+            testBtn.Radius = 3;
             testBtn.FontSize = 9.5f;
-            testBtn.Size = new Size(104, 32);
+            testBtn.Size = new Size(halfBtn, 32);
             testBtn.Click += delegate { ToggleTest(); };
 
             syncBtn = new ActionButton();
@@ -521,47 +721,29 @@ namespace MultiHeadphone
             syncBtn.HoverColor = Theme.InputHover;
             syncBtn.TextColor = Theme.Accent;
             syncBtn.BorderColor = Theme.CardBorder;
-            syncBtn.Radius = 2;
+            syncBtn.Radius = 3;
             syncBtn.FontSize = 9.5f;
             syncBtn.TextStyle = FontStyle.Bold;
-            syncBtn.Size = new Size(154, 32);
+            syncBtn.Size = new Size(LeftColW - 28 - halfBtn - 8, 32);
             syncBtn.Click += delegate { RunAutoSync(); };
 
-            phonesBtn = new ActionButton();
-            phonesBtn.Text = "QR Phones (0)";
-            phonesBtn.FillColor = Theme.InputBg;
-            phonesBtn.HoverColor = Theme.InputHover;
-            phonesBtn.TextColor = Theme.Good;
-            phonesBtn.BorderColor = Theme.CardBorder;
-            phonesBtn.Radius = 2;
-            phonesBtn.FontSize = 9.25f;
-            phonesBtn.TextStyle = FontStyle.Bold;
-            phonesBtn.Size = new Size(InnerW - 274, 32);
-            phonesBtn.Click += delegate { ShowQrDialog(); };
-
-            // SHARE AUDIO primary button
             shareBtn = new ActionButton();
             shareBtn.Text = "Share Audio";
             shareBtn.FillColor = Theme.Accent;
             shareBtn.HoverColor = Theme.AccentHover;
             shareBtn.TextColor = Theme.AccentText;
             shareBtn.BorderColor = Color.Transparent;
-            shareBtn.Radius = 2;
+            shareBtn.Radius = 4;
             shareBtn.FontSize = 10.5f;
             shareBtn.TextStyle = FontStyle.Bold;
-            shareBtn.Size = new Size(InnerW, 40);
+            shareBtn.Size = new Size(LeftColW - 28, 38);
             shareBtn.Click += delegate { ToggleShare(); };
 
-            // Per-device cards container
-            cardsPanel = new Panel();
-            cardsPanel.BackColor = Theme.Bg;
-            cardsPanel.Width = InnerW;
-
             launchAtStartupChk = new CheckBox();
-            launchAtStartupChk.Text = "Launch at Windows startup";
+            launchAtStartupChk.Text = "Launch at startup";
             launchAtStartupChk.AutoSize = true;
             launchAtStartupChk.ForeColor = Theme.Text;
-            launchAtStartupChk.BackColor = Theme.Bg;
+            launchAtStartupChk.BackColor = Theme.Card;
             launchAtStartupChk.Checked = IsStartupEnabled();
             launchAtStartupChk.CheckedChanged += delegate
             {
@@ -577,7 +759,7 @@ namespace MultiHeadphone
             autoSyncBgChk.Text = "Auto-sync in background";
             autoSyncBgChk.AutoSize = true;
             autoSyncBgChk.ForeColor = Theme.Text;
-            autoSyncBgChk.BackColor = Theme.Bg;
+            autoSyncBgChk.BackColor = Theme.Card;
             autoSyncBgChk.Checked = true;
             autoSyncBgChk.CheckedChanged += delegate
             {
@@ -585,50 +767,95 @@ namespace MultiHeadphone
                 if (!suppressEvents) SaveSettings();
             };
 
-            // Bottom status bar + Quit button in bottom-right corner
-            statusDot = new Label();
-            statusDot.Text = "\u25CF";
-            statusDot.AutoSize = true;
-            statusDot.ForeColor = Theme.Muted;
-            statusDot.BackColor = Theme.Bg;
-            statusDot.Font = Theme.Font(9f, FontStyle.Regular);
+            outCard.Controls.AddRange(new Control[]
+            {
+                outHdrLbl, linkVolumesChk, dropdownsPanel, addDeviceBtn,
+                testBtn, syncBtn, shareBtn, launchAtStartupChk, autoSyncBgChk
+            });
 
-            statusText = new Label();
-            statusText.Text = "Ready";
-            statusText.AutoSize = false;
-            statusText.AutoEllipsis = true;
-            statusText.ForeColor = Theme.Muted;
-            statusText.BackColor = Theme.Bg;
-            statusText.Font = Theme.Font(8.75f, FontStyle.Regular);
+            // RIGHT COLUMN: CONNECTED OUTPUT SPEAKERS & CARDS
+            cardsHdrLbl = MakeSectionLabel("CONNECTED OUTPUT SPEAKERS", 430, 68);
 
-            versionLbl = new Label();
-            versionLbl.Text = "v1.0.0";
-            versionLbl.AutoSize = true;
-            versionLbl.ForeColor = Theme.Muted;
-            versionLbl.BackColor = Theme.Bg;
-            versionLbl.Font = Theme.Font(8.25f, FontStyle.Regular);
+            btNoticeLbl = new Label();
+            btNoticeLbl.Text = "Bluetooth connected - Auto-Sync active";
+            btNoticeLbl.TextAlign = ContentAlignment.MiddleCenter;
+            btNoticeLbl.AutoSize = false;
+            btNoticeLbl.ForeColor = Theme.Warn;
+            btNoticeLbl.BackColor = Theme.WarnBg;
+            btNoticeLbl.BorderStyle = BorderStyle.FixedSingle;
+            btNoticeLbl.Font = Theme.Font(8.25f, FontStyle.Bold);
+            btNoticeLbl.Size = new Size(248, 22);
+            btNoticeLbl.Visible = false;
 
-            quitBtn = new ActionButton();
-            quitBtn.Text = "Quit";
-            quitBtn.FillColor = Theme.InputBg;
-            quitBtn.HoverColor = Theme.StopBg;
-            quitBtn.TextColor = Theme.Text;
-            quitBtn.BorderColor = Theme.CardBorder;
-            quitBtn.Radius = 2;
-            quitBtn.FontSize = 8.5f;
-            quitBtn.TextStyle = FontStyle.Regular;
-            quitBtn.Size = new Size(54, 24);
-            quitBtn.Click += delegate { QuitApp(); };
+            cardsPanel = new Panel();
+            cardsPanel.BackColor = Theme.Bg;
+            cardsPanel.AutoScroll = true;
 
             Controls.AddRange(new Control[]
             {
-                btNoticeLbl, srcHdrLbl, showAllChk, sourceCombo, refreshBtn,
-                mixerLbl, mixerCombo, boostChk,
-                micToggleBtn, micCombo, micVolSlider, micVolVal,
-                outHdrLbl, dropdownsPanel, addDeviceBtn, linkVolumesChk,
-                testBtn, syncBtn, phonesBtn, shareBtn, cardsPanel, launchAtStartupChk, autoSyncBgChk,
-                statusDot, statusText, versionLbl, quitBtn
+                headerBar, srcCard, micCard, outCard, cardsHdrLbl, btNoticeLbl, cardsPanel
             });
+        }
+
+        void LayoutHeader()
+        {
+            if (headerBar == null) return;
+            headerBar.Bounds = new Rectangle(0, 0, ClientSize.Width, HeaderH);
+            brandLbl.Location = new Point(Pad, 13);
+            versionLbl.Location = new Point(brandLbl.Right + 6, 20);
+            updateBtn.Location = new Point(versionLbl.Right + 10, 14);
+
+            quitBtn.Location = new Point(ClientSize.Width - Pad - quitBtn.Width, 13);
+            phonesBtn.Location = new Point(quitBtn.Left - 10 - phonesBtn.Width, 13);
+
+            int statusRight = phonesBtn.Left - 14;
+            int statusLeft = (updateBtn.Visible ? updateBtn.Right : versionLbl.Right) + 14;
+            int statusW = Math.Max(80, statusRight - statusLeft - 18);
+            statusDot.Location = new Point(statusLeft, 18);
+            statusText.Bounds = new Rectangle(statusLeft + 16, 17, statusW, 20);
+        }
+
+        void LayoutWindow()
+        {
+            if (headerBar == null) return;
+            LayoutHeader();
+
+            int topY = HeaderH + 12;
+            srcCard.Bounds = new Rectangle(Pad, topY, LeftColW, 122);
+            micCard.Bounds = new Rectangle(Pad, srcCard.Bottom + 10, LeftColW, 100);
+
+            int outY = micCard.Bottom + 10;
+            addDeviceBtn.Location = new Point(14, dropdownsPanel.Bottom + 4);
+            addDeviceBtn.Enabled = (slots.Count < MaxSlots);
+
+            int btnY = addDeviceBtn.Bottom + 10;
+            testBtn.Location = new Point(14, btnY);
+            syncBtn.Location = new Point(testBtn.Right + 8, btnY);
+            shareBtn.Location = new Point(14, testBtn.Bottom + 10);
+
+            int chkY = shareBtn.Bottom + 10;
+            launchAtStartupChk.Location = new Point(14, chkY);
+            autoSyncBgChk.Location = new Point(LeftColW - autoSyncBgChk.Width - 14, chkY);
+            int outH = launchAtStartupChk.Bottom + 12;
+            outCard.Bounds = new Rectangle(Pad, outY, LeftColW, outH);
+
+            int rightX = Pad + LeftColW + 16;
+            int rightW = Math.Max(360, ClientSize.Width - rightX - Pad);
+            cardsHdrLbl.Location = new Point(rightX, topY + 2);
+            btNoticeLbl.Visible = anyBluetoothSelected;
+            btNoticeLbl.Location = new Point(rightX + rightW - btNoticeLbl.Width, topY);
+
+            int cardsY = topY + 26;
+            int cardsH = Math.Max(280, ClientSize.Height - cardsY - 14);
+            cardsPanel.Bounds = new Rectangle(rightX, cardsY, rightW, cardsH);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (WindowState == FormWindowState.Minimized) return;
+            LayoutWindow();
+            RebuildCardsOnly();
         }
 
         void BuildTray()
@@ -703,7 +930,6 @@ namespace MultiHeadphone
         {
             if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
             {
-                // Close button keeps the app running in the background (system tray)
                 e.Cancel = true;
                 Hide();
                 if (!shownTrayTip)
@@ -761,25 +987,37 @@ namespace MultiHeadphone
             Theme.ApplyTitleBar(Handle);
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
-            btNoticeLbl.ForeColor = Theme.Warn;
-            btNoticeLbl.BackColor = Theme.WarnBg;
-            srcHdrLbl.ForeColor = Theme.Muted; srcHdrLbl.BackColor = Theme.Bg;
-            outHdrLbl.ForeColor = Theme.Muted; outHdrLbl.BackColor = Theme.Bg;
-            mixerLbl.ForeColor = Theme.Text; mixerLbl.BackColor = Theme.Bg;
-            mixerCombo.BackColor = Theme.WindowBg; mixerCombo.ForeColor = Theme.Text;
-            boostChk.ForeColor = Theme.Text; boostChk.BackColor = Theme.Bg;
-            micCombo.BackColor = Theme.WindowBg; micCombo.ForeColor = Theme.Text;
-            micVolVal.ForeColor = Theme.Muted; micVolVal.BackColor = Theme.Bg;
-            showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Bg;
-            linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Bg;
-            launchAtStartupChk.ForeColor = Theme.Text; launchAtStartupChk.BackColor = Theme.Bg;
-            autoSyncBgChk.ForeColor = Theme.Text; autoSyncBgChk.BackColor = Theme.Bg;
-            sourceCombo.BackColor = Theme.WindowBg; sourceCombo.ForeColor = Theme.Text;
-            dropdownsPanel.BackColor = Theme.Bg;
+
+            headerBar.BackColor = Theme.Card;
+            brandLbl.ForeColor = Theme.Text; brandLbl.BackColor = Theme.Card;
+            versionLbl.ForeColor = Theme.Muted; versionLbl.BackColor = Theme.Card;
+            statusDot.BackColor = Theme.Card;
+            statusText.ForeColor = Theme.Muted; statusText.BackColor = Theme.Card;
+
+            srcCard.BackColor = Theme.Card;
+            micCard.BackColor = Theme.Card;
+            outCard.BackColor = Theme.Card;
+            dropdownsPanel.BackColor = Theme.Card;
             cardsPanel.BackColor = Theme.Bg;
-            statusDot.BackColor = Theme.Bg;
-            statusText.ForeColor = Theme.Muted; statusText.BackColor = Theme.Bg;
-            versionLbl.ForeColor = Theme.Muted; versionLbl.BackColor = Theme.Bg;
+
+            btNoticeLbl.ForeColor = Theme.Warn; btNoticeLbl.BackColor = Theme.WarnBg;
+            srcHdrLbl.ForeColor = Theme.Muted; srcHdrLbl.BackColor = Theme.Card;
+            micHdrLbl.ForeColor = Theme.Muted; micHdrLbl.BackColor = Theme.Card;
+            outHdrLbl.ForeColor = Theme.Muted; outHdrLbl.BackColor = Theme.Card;
+            cardsHdrLbl.ForeColor = Theme.Muted; cardsHdrLbl.BackColor = Theme.Bg;
+
+            mixerLbl.ForeColor = Theme.Muted; mixerLbl.BackColor = Theme.Card;
+            mixerCombo.BackColor = Theme.WindowBg; mixerCombo.ForeColor = Theme.Text;
+            boostChk.ForeColor = Theme.Text; boostChk.BackColor = Theme.Card;
+            showAllChk.ForeColor = Theme.Text; showAllChk.BackColor = Theme.Card;
+            micEchoChk.ForeColor = Theme.Text; micEchoChk.BackColor = Theme.Card;
+            micCombo.BackColor = Theme.WindowBg; micCombo.ForeColor = Theme.Text;
+            micVolLbl.ForeColor = Theme.Muted; micVolLbl.BackColor = Theme.Card;
+            micVolVal.ForeColor = Theme.Text; micVolVal.BackColor = Theme.Card;
+            linkVolumesChk.ForeColor = Theme.Text; linkVolumesChk.BackColor = Theme.Card;
+            launchAtStartupChk.ForeColor = Theme.Text; launchAtStartupChk.BackColor = Theme.Card;
+            autoSyncBgChk.ForeColor = Theme.Text; autoSyncBgChk.BackColor = Theme.Card;
+            sourceCombo.BackColor = Theme.WindowBg; sourceCombo.ForeColor = Theme.Text;
 
             refreshBtn.FillColor = Theme.InputBg; refreshBtn.HoverColor = Theme.InputHover; refreshBtn.TextColor = Theme.Text; refreshBtn.BorderColor = Theme.CardBorder;
             addDeviceBtn.FillColor = Theme.InputBg; addDeviceBtn.HoverColor = Theme.InputHover; addDeviceBtn.TextColor = Theme.Text; addDeviceBtn.BorderColor = Theme.CardBorder;
@@ -792,10 +1030,6 @@ namespace MultiHeadphone
             Invalidate(true);
         }
 
-        /// <summary>
-        /// Pre-assumes ~180ms of Bluetooth A2DP wireless delay when a Bluetooth device is selected
-        /// alongside a wired speaker (so wired speakers are pre-delayed to match Bluetooth out of the box).
-        /// </summary>
         void PreAssumeBluetoothLatency(OutputSlotConfig newlySelectedBt)
         {
             if (newlySelectedBt == null || !newlySelectedBt.IsBluetooth) return;
@@ -870,7 +1104,6 @@ namespace MultiHeadphone
                 if (vd != null) virtualSpeakerId = vd.Id;
                 foreach (AudioDeviceInfo d in allRender)
                 {
-                    // Hide the virtual MultiHeadphone speaker from Output Devices so you never feed it back into itself
                     if (!d.IsVirtualCable) renderDevices.Add(d);
                 }
             }
@@ -888,12 +1121,10 @@ namespace MultiHeadphone
             sourceCombo.Items.Clear();
             sourceCombo.Items.Add(new SourceItem { Id = null, ProcessId = 0, Name = "System Audio (All Apps)", Flow = EDataFlow.Render });
 
-            // List running apps with active audio sessions (or all windowed apps if "Show all" is ticked)
             List<AudioAppInfo> apps = AudioDevices.ListAudioApps(showAllChk.Checked);
             foreach (AudioAppInfo app in apps)
                 sourceCombo.Items.Add(new SourceItem { Id = null, ProcessId = app.ProcessId, Name = app.DisplayName, Flow = EDataFlow.Render });
 
-            // When "Show all" is checked, also include Microphone / Line-In inputs
             if (showAllChk.Checked)
             {
                 foreach (AudioDeviceInfo d in captureDevices)
@@ -951,8 +1182,9 @@ namespace MultiHeadphone
                 }
                 SourceItem mItem = micCombo.SelectedItem as SourceItem;
                 engine.MicGain = micVolSlider.Value / 100f;
+                engine.MicEchoCancelEnabled = micEchoChk.Checked;
                 engine.StartMicRelay(mItem != null ? mItem.Id : null);
-                SetStatus(Theme.Good, "Live Mic ON - relaying to speakers & all QR phones");
+                SetStatus(Theme.Good, "Live Mic ON - echo cancel active, relaying everywhere");
             }
             UpdateMicButton();
         }
@@ -1006,12 +1238,10 @@ namespace MultiHeadphone
         {
             suppressEvents = true;
 
-            // Ensure every slot points to a valid, unique active device while remembering PreferredDeviceId across disconnects
             HashSet<string> assigned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool[] matchedPreferred = new bool[slots.Count];
-            bool anyBluetooth = false;
+            anyBluetoothSelected = false;
 
-            // Pass 1: restore any slot whose preferred (or current) device is connected
             for (int i = 0; i < slots.Count; i++)
             {
                 OutputSlotConfig s = slots[i];
@@ -1028,7 +1258,6 @@ namespace MultiHeadphone
                 }
             }
 
-            // Pass 2: for disconnected preferred devices, use an unused fallback temporarily without erasing PreferredDeviceId
             for (int i = 0; i < slots.Count; i++)
             {
                 OutputSlotConfig s = slots[i];
@@ -1058,27 +1287,9 @@ namespace MultiHeadphone
                         s.IsBluetooth = false;
                     }
                 }
-                if (s.IsBluetooth) anyBluetooth = true;
+                if (s.IsBluetooth) anyBluetoothSelected = true;
             }
 
-            // Show "Bluetooth may not sync properly" banner at top when any selected output is Bluetooth
-            btNoticeLbl.Visible = anyBluetooth;
-            int topOffset = anyBluetooth ? 32 : 0;
-            srcHdrLbl.Location = new Point(Pad, 14 + topOffset);
-            showAllChk.Location = new Point(Pad + InnerW - 76, 12 + topOffset);
-            sourceCombo.Location = new Point(Pad, 38 + topOffset);
-            refreshBtn.Location = new Point(Pad + InnerW - 34, 37 + topOffset);
-            mixerLbl.Location = new Point(Pad, 79 + topOffset);
-            mixerCombo.Location = new Point(Pad + 102, 74 + topOffset);
-            boostChk.Location = new Point(Pad + InnerW - 114, 78 + topOffset);
-            micToggleBtn.Location = new Point(Pad, 110 + topOffset);
-            micCombo.Location = new Point(Pad + 102, 110 + topOffset);
-            micVolSlider.Location = new Point(Pad + InnerW - 112, 113 + topOffset);
-            micVolVal.Location = new Point(Pad + InnerW - 38, 113 + topOffset);
-            outHdrLbl.Location = new Point(Pad, 150 + topOffset);
-            dropdownsPanel.Location = new Point(Pad, 174 + topOffset);
-
-            // 1. Output device dropdowns (each dropdown only shows its own device + unused devices)
             dropdownsPanel.SuspendLayout();
             while (dropdownsPanel.Controls.Count > 0)
             {
@@ -1087,13 +1298,14 @@ namespace MultiHeadphone
                 c.Dispose();
             }
 
+            int ddAreaW = dropdownsPanel.Width;
             int dy = 0;
             for (int i = 0; i < slots.Count; i++)
             {
                 int slotIndex = i;
                 OutputSlotConfig slot = slots[i];
                 bool canRemove = slots.Count > 2;
-                int cbWidth = canRemove ? InnerW - 34 : InnerW;
+                int cbWidth = canRemove ? ddAreaW - 34 : ddAreaW;
 
                 ComboBox cb = MakeDarkCombo(0, dy, cbWidth);
                 int selected = -1;
@@ -1135,9 +1347,9 @@ namespace MultiHeadphone
                     rm.HoverColor = Theme.StopBg;
                     rm.TextColor = Theme.Text;
                     rm.BorderColor = Theme.CardBorder;
-                    rm.Radius = 6;
+                    rm.Radius = 4;
                     rm.FontSize = 10f;
-                    rm.Bounds = new Rectangle(InnerW - 28, dy, 28, 28);
+                    rm.Bounds = new Rectangle(ddAreaW - 28, dy, 28, 28);
                     rm.Click += delegate
                     {
                         slots.RemoveAt(slotIndex);
@@ -1148,26 +1360,12 @@ namespace MultiHeadphone
                     };
                     dropdownsPanel.Controls.Add(rm);
                 }
-                dy += 36;
+                dy += 34;
             }
             dropdownsPanel.Height = dy;
             dropdownsPanel.ResumeLayout();
 
-            // Position buttons below dropdowns
-            int y = dropdownsPanel.Bottom + 4;
-            addDeviceBtn.Location = new Point(Pad, y);
-            addDeviceBtn.Enabled = (slots.Count < MaxSlots);
-            linkVolumesChk.Location = new Point(Pad + InnerW - 102, y + 4);
-
-            y += 40;
-            testBtn.Location = new Point(Pad, y);
-            syncBtn.Location = new Point(Pad + 112, y);
-            phonesBtn.Location = new Point(Pad + 274, y);
-
-            y += 42;
-            shareBtn.Location = new Point(Pad, y);
-
-            cardsPanel.Location = new Point(Pad, shareBtn.Bottom + 14);
+            LayoutWindow();
             RebuildCardsOnly();
 
             suppressEvents = false;
@@ -1175,6 +1373,7 @@ namespace MultiHeadphone
 
         void RebuildCardsOnly()
         {
+            if (cardsPanel == null) return;
             cardsPanel.SuspendLayout();
             while (cardsPanel.Controls.Count > 0)
             {
@@ -1183,31 +1382,31 @@ namespace MultiHeadphone
                 c.Dispose();
             }
 
+            int needTotalH = slots.Count * 150;
+            int cardW = Math.Max(320, cardsPanel.Width - (needTotalH > cardsPanel.Height ? 22 : 4));
+
             int cy = 0;
             for (int i = 0; i < slots.Count; i++)
             {
                 OutputSlotConfig slot = slots[i];
                 int slotIdx = i;
                 RoundedCard card = new RoundedCard();
-                card.Bounds = new Rectangle(0, cy, InnerW, 144);
+                card.Bounds = new Rectangle(0, cy, cardW, 140);
 
-                // Badge A / B / C / D
                 BadgeLabel badge = new BadgeLabel();
                 badge.Text = ((char)('A' + i)).ToString();
                 badge.BadgeColor = Theme.BadgeColors[i % Theme.BadgeColors.Length];
-                badge.Location = new Point(14, 14);
+                badge.Location = new Point(14, 13);
 
-                // Channel selector RIGHT BESIDE the device name (Stereo | Mono | L | R)
                 ChannelPill chPill = new ChannelPill();
                 chPill.Mode = slot.ChannelMode;
-                chPill.Location = new Point(InnerW - 14 - chPill.Width, 14);
+                chPill.Location = new Point(cardW - 14 - chPill.Width, 13);
                 chPill.ModeChanged += delegate
                 {
                     slot.ChannelMode = chPill.Mode;
                     SaveSettings();
                 };
 
-                // Device Name
                 Label nameLbl = new Label();
                 nameLbl.Text = string.IsNullOrEmpty(slot.DeviceName) ? "(No device)" : slot.DeviceName;
                 nameLbl.AutoSize = false;
@@ -1215,17 +1414,16 @@ namespace MultiHeadphone
                 nameLbl.ForeColor = Theme.Text;
                 nameLbl.BackColor = Theme.Card;
                 nameLbl.Font = Theme.Font(9.5f, FontStyle.Bold);
-                nameLbl.Bounds = new Rectangle(46, 16, chPill.Left - 54, 22);
+                nameLbl.Bounds = new Rectangle(46, 15, Math.Max(80, chPill.Left - 54), 22);
 
-                // Sound / EQ profile dropdown right below the speaker's name (Normal / Bass / Treble)
                 Label toneLbl = new Label();
                 toneLbl.Text = "Sound";
                 toneLbl.ForeColor = Theme.Muted;
                 toneLbl.BackColor = Theme.Card;
                 toneLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-                toneLbl.Bounds = new Rectangle(14, 48, 56, 20);
+                toneLbl.Bounds = new Rectangle(14, 47, 56, 20);
 
-                ComboBox toneCombo = MakeDarkCombo(74, 44, InnerW - 88);
+                ComboBox toneCombo = MakeDarkCombo(74, 43, cardW - 88);
                 toneCombo.Items.AddRange(new object[]
                 {
                     "Normal",
@@ -1244,13 +1442,12 @@ namespace MultiHeadphone
                     SaveSettings();
                 };
 
-                // Volume row
                 Label volLbl = new Label();
                 volLbl.Text = "Volume";
                 volLbl.ForeColor = Theme.Muted;
                 volLbl.BackColor = Theme.Card;
                 volLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-                volLbl.Bounds = new Rectangle(14, 80, 56, 20);
+                volLbl.Bounds = new Rectangle(14, 79, 56, 20);
 
                 Label volVal = new Label();
                 volVal.Text = slot.VolumePercent + "%";
@@ -1258,14 +1455,14 @@ namespace MultiHeadphone
                 volVal.ForeColor = Theme.Text;
                 volVal.BackColor = Theme.Card;
                 volVal.Font = Theme.Font(8.75f, FontStyle.Regular);
-                volVal.Bounds = new Rectangle(InnerW - 62, 78, 48, 22);
+                volVal.Bounds = new Rectangle(cardW - 62, 77, 48, 22);
 
                 DarkSlider volSlider = new DarkSlider();
                 volSlider.Minimum = 0;
                 volSlider.Maximum = 100;
                 volSlider.Value = slot.VolumePercent;
                 volSlider.Tag = "vol_" + slotIdx;
-                volSlider.Bounds = new Rectangle(74, 78, InnerW - 142, 22);
+                volSlider.Bounds = new Rectangle(74, 77, cardW - 142, 22);
                 volSlider.ValueChanged += delegate
                 {
                     slot.VolumePercent = volSlider.Value;
@@ -1283,13 +1480,12 @@ namespace MultiHeadphone
                     SaveSettings();
                 };
 
-                // Latency row
                 Label latLbl = new Label();
                 latLbl.Text = "Latency";
                 latLbl.ForeColor = Theme.Muted;
                 latLbl.BackColor = Theme.Card;
                 latLbl.Font = Theme.Font(8.75f, FontStyle.Regular);
-                latLbl.Bounds = new Rectangle(14, 110, 56, 20);
+                latLbl.Bounds = new Rectangle(14, 108, 56, 20);
 
                 TextBox latBox = new TextBox();
                 latBox.Text = slot.LatencyMs.ToString();
@@ -1298,13 +1494,13 @@ namespace MultiHeadphone
                 latBox.BorderStyle = BorderStyle.FixedSingle;
                 latBox.TextAlign = HorizontalAlignment.Right;
                 latBox.Font = Theme.Font(8.75f, FontStyle.Regular);
-                latBox.Bounds = new Rectangle(InnerW - 64, 108, 50, 22);
+                latBox.Bounds = new Rectangle(cardW - 64, 106, 50, 22);
 
                 DarkSlider latSlider = new DarkSlider();
                 latSlider.Minimum = 0;
                 latSlider.Maximum = 500;
                 latSlider.Value = Math.Min(500, slot.LatencyMs);
-                latSlider.Bounds = new Rectangle(74, 108, InnerW - 146, 22);
+                latSlider.Bounds = new Rectangle(74, 106, cardW - 146, 22);
                 latSlider.ValueChanged += delegate
                 {
                     slot.LatencyMs = latSlider.Value;
@@ -1333,21 +1529,10 @@ namespace MultiHeadphone
                     latLbl, latSlider, latBox
                 });
                 cardsPanel.Controls.Add(card);
-                cy += 154;
+                cy += 150;
             }
 
-            cardsPanel.Height = cy;
             cardsPanel.ResumeLayout();
-
-            // Position startup option, background auto-sync option, footer and resize window height neatly
-            launchAtStartupChk.Location = new Point(Pad, cardsPanel.Bottom + 4);
-            autoSyncBgChk.Location = new Point(Pad + InnerW - autoSyncBgChk.Width, cardsPanel.Bottom + 4);
-            int footY = launchAtStartupChk.Bottom + 8;
-            statusDot.Location = new Point(Pad, footY + 2);
-            statusText.Bounds = new Rectangle(Pad + 18, footY + 2, InnerW - 134, 20);
-            versionLbl.Location = new Point(Pad + InnerW - 106, footY + 4);
-            quitBtn.Location = new Point(Pad + InnerW - quitBtn.Width, footY);
-            ClientSize = new Size(InnerW + Pad * 2, footY + 34);
         }
 
         void SyncLinkedVolumeControls(int val, Control source)
@@ -1413,7 +1598,6 @@ namespace MultiHeadphone
                 uint srcPid = src != null ? src.ProcessId : 0;
                 EDataFlow srcFlow = src != null ? src.Flow : EDataFlow.Render;
 
-                // When "System Audio (All Apps)" is selected and our virtual speaker is the Windows default, capture from it cleanly
                 if (srcPid == 0 && string.IsNullOrEmpty(srcId) && !string.IsNullOrEmpty(virtualSpeakerId))
                 {
                     string curDef = AudioDevices.GetDefaultDeviceId(EDataFlow.Render);
@@ -1459,7 +1643,7 @@ namespace MultiHeadphone
                 try
                 {
                     engine.StartSyncTest(slots);
-                    SetStatus(Theme.TestActiveBg, "Testing sync: single beep + steady tone = in sync; wavering = adjust Latency");
+                    SetStatus(Theme.TestActiveBg, "Testing sync: single beep + tone = in sync");
                 }
                 catch (Exception ex)
                 {
@@ -1694,6 +1878,12 @@ namespace MultiHeadphone
                                 engine.MicGain = mv / 100f;
                             }
                         }
+                        else if (k == "MicEchoCancel")
+                        {
+                            bool ec = (v != "0");
+                            micEchoChk.Checked = ec;
+                            engine.MicEchoCancelEnabled = ec;
+                        }
                         else if (k == "VolumeMixer")
                         {
                             int vm;
@@ -1810,6 +2000,7 @@ namespace MultiHeadphone
                 sb.AppendLine("PhoneSyncOffsetMs=" + phoneServer.SyncOffsetMs);
                 sb.AppendLine("PhoneDefaultTone=" + phoneServer.DefaultToneMode);
                 sb.AppendLine("MicVolume=" + micVolSlider.Value);
+                sb.AppendLine("MicEchoCancel=" + (micEchoChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));
                 sb.AppendLine("SlotCount=" + slots.Count);
                 for (int i = 0; i < slots.Count; i++)

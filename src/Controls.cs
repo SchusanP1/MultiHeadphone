@@ -171,7 +171,7 @@ namespace MultiHeadphone
 
     internal sealed class RoundedCard : Panel
     {
-        public int Radius = 2;
+        public int Radius = 6;
 
         public RoundedCard()
         {
@@ -183,13 +183,15 @@ namespace MultiHeadphone
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
-            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 2f, Height - 2f);
+            using (GraphicsPath path = Theme.RoundRect(r, Radius))
             using (SolidBrush b = new SolidBrush(Theme.Card))
             using (Pen pen = new Pen(Theme.CardBorder, 1f))
             {
-                g.FillRectangle(b, r);
-                g.DrawRectangle(pen, r);
+                g.FillPath(b, path);
+                g.DrawPath(pen, path);
             }
         }
     }
