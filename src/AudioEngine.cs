@@ -1035,7 +1035,9 @@ namespace MultiHeadphone
                 {
                     if (slot.LiveChirpActive && slot.LiveChirp != null)
                     {
-                        PlayOneShotChirp(slot);
+                        PlayOneShotChirp(slot, epVol, hasStereo, origL, origR);
+                        lastVol = -1;
+                        lastCh = -1;
                     }
                     int curVol = slot.VolumePercent;
                     int curCh = slot.Channel;
@@ -1076,7 +1078,7 @@ namespace MultiHeadphone
             }
         }
 
-        static void PlayOneShotChirp(OutputSlotConfig slot)
+        static void PlayOneShotChirp(OutputSlotConfig slot, IAudioEndpointVolume epVol, bool hasStereo, float origL, float origR)
         {
             float[] chirp = slot.LiveChirp;
             if (chirp == null || chirp.Length == 0 || string.IsNullOrEmpty(slot.DeviceId))
@@ -1090,9 +1092,27 @@ namespace MultiHeadphone
             IAudioClient client = null;
             IAudioRenderClient render = null;
             IntPtr fmt = IntPtr.Zero;
+            float savedL = origL, savedR = origR;
+            bool raisedVol = false;
 
             try
             {
+                if (epVol != null && hasStereo)
+                {
+                    try
+                    {
+                        epVol.GetChannelVolumeLevelScalar(0, out savedL);
+                        epVol.GetChannelVolumeLevelScalar(1, out savedR);
+                        float syncLvl = Math.Max(0.65f, Math.Max(origL, origR));
+                        if (syncLvl > 1f) syncLvl = 1f;
+                        Guid syncCtx = Guid.Empty;
+                        epVol.SetChannelVolumeLevelScalar(0, syncLvl, ref syncCtx);
+                        epVol.SetChannelVolumeLevelScalar(1, syncLvl, ref syncCtx);
+                        raisedVol = true;
+                    }
+                    catch { }
+                }
+
                 en = AudioDevices.CreateEnumerator();
                 if (en.GetDevice(slot.DeviceId, out dev) != 0 || dev == null) return;
 
@@ -1120,10 +1140,18 @@ namespace MultiHeadphone
                 render = (IAudioRenderClient)obj;
                 obj = null;
 
+                uint primeFrames = Math.Min(bufferFrameCount, (uint)Math.Max(128, outRate / 50));
+                IntPtr primePtr;
+                if (primeFrames > 0 && render.GetBuffer(primeFrames, out primePtr) == 0)
+                {
+                    render.ReleaseBuffer(primeFrames, AudioClientBufferFlags.Silent);
+                }
+
                 if (client.Start() != 0) return;
+                Thread.Sleep(20); // warm WASAPI DMA clock so emit timestamp matches active RenderLoop
 
                 double step = (outRate > 0) ? ((double)slot.LiveChirpRate / outRate) : 1.0;
-                float sGain = Math.Max(0.60f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)));
+                float sGain = Math.Max(0.75f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)));
                 double pos = 0.0;
                 bool markedEmit = false;
                 byte[] buf = new byte[bufferFrameCount * wf.BlockAlign];
@@ -1168,12 +1196,28 @@ namespace MultiHeadphone
                         render.ReleaseBuffer(avail, AudioClientBufferFlags.None);
                     }
                 }
-                Thread.Sleep(40);
+
+                for (int w = 0; w < 22; w++)
+                {
+                    uint drainPad = 0;
+                    if (client.GetCurrentPadding(out drainPad) != 0 || drainPad == 0) break;
+                    Thread.Sleep(10);
+                }
             }
             catch { }
             finally
             {
                 slot.LiveChirpActive = false;
+                if (raisedVol && epVol != null && hasStereo)
+                {
+                    try
+                    {
+                        Guid syncCtx = Guid.Empty;
+                        epVol.SetChannelVolumeLevelScalar(0, savedL, ref syncCtx);
+                        epVol.SetChannelVolumeLevelScalar(1, savedR, ref syncCtx);
+                    }
+                    catch { }
+                }
                 if (client != null) { try { client.Stop(); } catch { } try { client.Reset(); } catch { } }
                 if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
                 if (render != null) { try { Marshal.FinalReleaseComObject(render); } catch { } render = null; }
@@ -1962,7 +2006,7 @@ namespace MultiHeadphone
                                         slot.LiveChirpEmitPaddingSec = (double)padding / outRate;
                                         Interlocked.Exchange(ref slot.LiveChirpEmitTick, Stopwatch.GetTimestamp());
                                     }
-                                    float sGain = Math.Max(0.60f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
+                                    float sGain = Math.Max(0.75f, Math.Max(0f, Math.Min(1f, slot.VolumePercent / 100f)) * masterGain);
                                     int sOff = 0;
                                     for (int i = 0; i < nSilent; i++)
                                     {
@@ -2446,7 +2490,7 @@ namespace MultiHeadphone
                                 int cIdx = (int)slot.LiveChirpPos;
                                 if (cIdx < liveChirp.Length)
                                 {
-                                    float cVal = liveChirp[cIdx] * 0.95f * Math.Max(0.60f, gain);
+                                    float cVal = liveChirp[cIdx] * 0.95f * Math.Max(0.75f, gain);
                                     oL += cVal;
                                     oR += cVal;
                                     slot.LiveChirpPos += liveChirpStep;
