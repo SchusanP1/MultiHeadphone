@@ -53,6 +53,8 @@ namespace MultiHeadphone
         Label mixerLbl;
         ComboBox mixerCombo;
         CheckBox boostChk;
+        Label jitterLbl;
+        ComboBox jitterCombo;
 
         RoundedCard micCard;
         Label micHdrLbl;
@@ -124,9 +126,9 @@ namespace MultiHeadphone
             Font = Theme.Font(9.5f, FontStyle.Regular);
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
-            MinimumSize = new Size(860, 560);
+            MinimumSize = new Size(860, 596);
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(940, 620);
+            ClientSize = new Size(940, 656);
             DoubleBuffered = true;
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -578,9 +580,36 @@ namespace MultiHeadphone
                 if (!suppressEvents) SaveSettings();
             };
 
+            jitterLbl = new Label();
+            jitterLbl.Text = "Jitter";
+            jitterLbl.AutoSize = true;
+            jitterLbl.ForeColor = Theme.Muted;
+            jitterLbl.BackColor = Theme.Card;
+            jitterLbl.Font = Theme.Font(8.75f, FontStyle.Bold);
+            jitterLbl.Location = new Point(14, 114);
+
+            jitterCombo = MakeDarkCombo(64, 109, LeftColW - 78);
+            jitterCombo.Items.AddRange(new object[]
+            {
+                "Fast (65 ms \u2022 Lowest Lag)",
+                "Balanced (95 ms \u2022 Default)",
+                "Smooth Anti-Jitter (140 ms)",
+                "Max Stability (200 ms \u2022 BT/Wi-Fi)"
+            });
+            jitterCombo.SelectedIndex = 1;
+            jitterCombo.SelectedIndexChanged += delegate
+            {
+                engine.JitterBufferMs = GetJitterMsForComboIndex(jitterCombo.SelectedIndex);
+                if (!suppressEvents)
+                {
+                    SaveSettings();
+                    SetStatus(Theme.Accent, "Playback jitter buffer set to " + engine.JitterBufferMs + " ms");
+                }
+            };
+
             srcCard.Controls.AddRange(new Control[]
             {
-                srcHdrLbl, showAllChk, sourceCombo, refreshBtn, mixerLbl, mixerCombo, boostChk
+                srcHdrLbl, showAllChk, sourceCombo, refreshBtn, mixerLbl, mixerCombo, boostChk, jitterLbl, jitterCombo
             });
 
             // LEFT CARD 2: LIVE MIC BROADCAST & INBUILT ECHO CANCELLER
@@ -841,7 +870,7 @@ namespace MultiHeadphone
             LayoutHeader();
 
             int topY = HeaderH + 12;
-            srcCard.Bounds = new Rectangle(Pad, topY, LeftColW, 122);
+            srcCard.Bounds = new Rectangle(Pad, topY, LeftColW, 156);
             micCard.Bounds = new Rectangle(Pad, srcCard.Bottom + 10, LeftColW, 100);
 
             int outY = micCard.Bottom + 10;
@@ -1763,6 +1792,25 @@ namespace MultiHeadphone
             qrDialog.Show(this);
         }
 
+        static int GetJitterMsForComboIndex(int idx)
+        {
+            if (idx == 0) return 65;
+            if (idx == 2) return 140;
+            if (idx == 3) return 200;
+            return 95;
+        }
+
+        void SetJitterComboFromMs(int ms)
+        {
+            int idx = 1;
+            if (ms <= 75) idx = 0;
+            else if (ms <= 115) idx = 1;
+            else if (ms <= 165) idx = 2;
+            else idx = 3;
+            jitterCombo.SelectedIndex = idx;
+            engine.JitterBufferMs = GetJitterMsForComboIndex(idx);
+        }
+
         void RunAutoSync()
         {
             if (isAutoSyncing) return;
@@ -1771,7 +1819,7 @@ namespace MultiHeadphone
                 ToggleShare();
                 if (!engine.IsSharing) return;
                 System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-                t.Interval = 350;
+                t.Interval = 650;
                 t.Tick += delegate
                 {
                     t.Stop();
@@ -1808,7 +1856,8 @@ namespace MultiHeadphone
                 return;
             }
 
-            if (CountConnectedOutputSlots() < 2)
+            int activeOutputCount = CountConnectedOutputSlots();
+            if (activeOutputCount < 2)
             {
                 if (syncedPhones)
                 {
@@ -1828,13 +1877,31 @@ namespace MultiHeadphone
             List<OutputSlotConfig> snapshot = new List<OutputSlotConfig>(slots);
             System.Threading.Thread t = new System.Threading.Thread(new System.Threading.ThreadStart(delegate
             {
-                AutoSyncResult result = AutoSync.MeasureLiveFast(engine, snapshot, delegate(string msg)
+                Action<string> reportProgress = delegate(string msg)
                 {
                     if (!IsDisposed)
                     {
                         try { BeginInvoke(new Action(delegate { SetStatus(Theme.Accent, msg); })); } catch { }
                     }
-                });
+                };
+
+                AutoSyncResult result = AutoSync.MeasureLiveFast(engine, snapshot, reportProgress);
+                bool usedIsolatedFallback = false;
+
+                if (!isBackground && !result.Success && activeOutputCount >= 2 && !IsDisposed)
+                {
+                    try
+                    {
+                        Invoke(new Action(delegate
+                        {
+                            SetStatus(Theme.Accent, "Sync Audio: running isolated ultrasonic calibration...");
+                            engine.Stop();
+                        }));
+                        usedIsolatedFallback = true;
+                        result = AutoSync.MeasureAndCompute(engine, snapshot, reportProgress);
+                    }
+                    catch { }
+                }
 
                 if (!IsDisposed)
                 {
@@ -1844,10 +1911,10 @@ namespace MultiHeadphone
                         {
                             isAutoSyncing = false;
                             string phoneTag = syncedPhones ? (" + " + phoneCnt + " phone(s)") : "";
+                            bool changed = false;
                             if (result.Success && result.DelaysMs != null)
                             {
                                 int threshold = isBackground ? 3 : 1;
-                                bool changed = false;
                                 for (int i = 0; i < Math.Min(slots.Count, result.DelaysMs.Length); i++)
                                 {
                                     if (Math.Abs(slots[i].LatencyMs - result.DelaysMs[i]) >= threshold)
@@ -1860,12 +1927,22 @@ namespace MultiHeadphone
                                 {
                                     RebuildCardsOnly();
                                     SaveSettings();
+                                }
+                            }
+
+                            if (usedIsolatedFallback)
+                            {
+                                RestartSharing();
+                                if (phoneServer.ConnectedCount > 0)
+                                    phoneServer.TriggerClientResync(null);
+                            }
+
+                            if (result.Success && result.DelaysMs != null)
+                            {
+                                if (changed)
                                     SetStatus(Theme.Good, result.Message + phoneTag);
-                                }
                                 else
-                                {
                                     SetStatus(Theme.Good, "In sync (" + result.Message + ")" + phoneTag);
-                                }
                             }
                             else if (!string.IsNullOrEmpty(result.Message))
                             {
@@ -1994,9 +2071,21 @@ namespace MultiHeadphone
                         {
                             phoneServer.SetSafeHttpsEnabled(v != "0");
                         }
+                        else if (k == "TunnelProvider")
+                        {
+                            int tp;
+                            if (int.TryParse(v, out tp) && tp >= 0 && tp <= 2)
+                                phoneServer.SetTunnelProvider(tp);
+                        }
                         else if (k == "QrServerEnabled")
                         {
                             phoneServer.QrEnabled = (v != "0");
+                        }
+                        else if (k == "JitterBufferMs")
+                        {
+                            int jm;
+                            if (int.TryParse(v, out jm) && jm >= 55 && jm <= 250)
+                                SetJitterComboFromMs(jm);
                         }
                         else if (k == "MicVolume")
                         {
@@ -2132,7 +2221,9 @@ namespace MultiHeadphone
                 sb.AppendLine("AllowPhoneMics=" + (phoneServer.AllowPhoneMics ? "1" : "0"));
                 sb.AppendLine("RoomKeyword=" + PhoneStreamServer.SanitizeKeyword(phoneServer.RoomKeyword));
                 sb.AppendLine("SafeHttps=" + (phoneServer.SafeHttpsEnabled ? "1" : "0"));
+                sb.AppendLine("TunnelProvider=" + phoneServer.TunnelProviderMode);
                 sb.AppendLine("QrServerEnabled=" + (phoneServer.QrEnabled ? "1" : "0"));
+                sb.AppendLine("JitterBufferMs=" + engine.JitterBufferMs);
                 sb.AppendLine("MicVolume=" + micVolSlider.Value);
                 sb.AppendLine("MicEchoCancel=" + (micEchoChk.Checked ? "1" : "0"));
                 sb.AppendLine("VolumeMixer=" + Math.Max(0, mixerCombo.SelectedIndex));

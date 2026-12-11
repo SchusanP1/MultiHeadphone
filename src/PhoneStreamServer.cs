@@ -280,6 +280,7 @@ namespace MultiHeadphone
         public volatile int DefaultToneMode = (int)SlotToneMode.Normal;
         public volatile bool AllowPhoneMics = false;
         public volatile bool SafeHttpsEnabled = true;
+        public volatile int TunnelProviderMode = 0; // 0 = Fast Instant SSH, 1 = localhost.run SSH, 2 = Cloudflare
         public volatile bool QrEnabled = true;
         public volatile string RoomKeyword = "multiheadphone";
 
@@ -390,6 +391,16 @@ namespace MultiHeadphone
             SafeHttpsEnabled = enabled;
             if (enabled && serverRunning) StartSafeHttpsTunnel();
             else StopSafeHttpsTunnel();
+        }
+
+        public void SetTunnelProvider(int mode)
+        {
+            if (mode < 0) mode = 0;
+            if (mode > 2) mode = 2;
+            if (TunnelProviderMode == mode) return;
+            TunnelProviderMode = mode;
+            if (SafeHttpsEnabled && serverRunning)
+                RestartSafeHttpsTunnel();
         }
 
         void NotifySafeHttpsChanged()
@@ -585,196 +596,120 @@ namespace MultiHeadphone
             }
         }
 
+        public static string FindSshExecutable()
+        {
+            try
+            {
+                string sysDir = Environment.SystemDirectory;
+                string winDir = Environment.GetEnvironmentVariable("windir");
+                string[] candidates = new string[]
+                {
+                    Path.Combine(sysDir, "OpenSSH\\ssh.exe"),
+                    string.IsNullOrEmpty(winDir) ? "" : Path.Combine(winDir, "Sysnative\\OpenSSH\\ssh.exe"),
+                    string.IsNullOrEmpty(winDir) ? "" : Path.Combine(winDir, "System32\\OpenSSH\\ssh.exe")
+                };
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i]))
+                        return candidates[i];
+                }
+                string pathEnv = Environment.GetEnvironmentVariable("PATH");
+                if (!string.IsNullOrEmpty(pathEnv))
+                {
+                    string[] dirs = pathEnv.Split(';');
+                    for (int i = 0; i < dirs.Length; i++)
+                    {
+                        string d = dirs[i].Trim().Trim('"');
+                        if (string.IsNullOrEmpty(d)) continue;
+                        string p = Path.Combine(d, "ssh.exe");
+                        if (File.Exists(p)) return p;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
         void RunSafeHttpsTunnelWorker(int gen, int targetPort)
         {
             try
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "MultiHeadphone");
-                Directory.CreateDirectory(dir);
-                string exePath = Path.Combine(dir, "cloudflared.exe");
+                int mode = TunnelProviderMode;
+                string sshPath = FindSshExecutable();
+                bool anyAttemptSucceeded = false;
 
-                if (!File.Exists(exePath) || new FileInfo(exePath).Length < 5000000)
+                if (mode != 2 && !string.IsNullOrEmpty(sshPath))
                 {
-                    lock (tunnelLock)
+                    if (mode == 0)
                     {
+                        // Fast Instant SSH (~1-2s): try Pinggy first, then localhost.run
+                        string pinggyArgs = "-p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=25 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -R 0:127.0.0.1:" + targetPort + " a.pinggy.io";
+                        anyAttemptSucceeded = RunSingleTunnelProcess(gen, sshPath, pinggyArgs, true, 9000, "Connecting Fast HTTPS (Pinggy)...");
                         if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
-                        safeHttpsStatus = "Preparing Safe HTTPS (one-time download)...";
-                    }
-                    NotifySafeHttpsChanged();
 
-                    string tmpPath = exePath + ".tmp";
-                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-                    using (WebClient wc = new WebClient())
-                    {
-                        wc.Headers.Add("User-Agent", "MultiHeadphone");
-                        wc.DownloadFile("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", tmpPath);
-                    }
-                    if (File.Exists(exePath)) File.Delete(exePath);
-                    File.Move(tmpPath, exePath);
-                }
-
-                lock (tunnelLock)
-                {
-                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
-                    safeHttpsStatus = "Connecting Safe HTTPS tunnel...";
-                }
-                NotifySafeHttpsChanged();
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = exePath;
-                psi.Arguments = "tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:" + targetPort;
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardError = true;
-                psi.RedirectStandardOutput = true;
-
-                Process proc = Process.Start(psi);
-                if (proc == null) return;
-
-                lock (tunnelLock)
-                {
-                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled)
-                    {
-                        try { proc.Kill(); proc.Dispose(); } catch { }
-                        return;
-                    }
-                    cloudflaredProc = proc;
-                    AssignProcessToKillJobLocked(proc);
-                }
-
-                proc.OutputDataReceived += delegate { };
-                proc.BeginOutputReadLine();
-
-                string pendingUrl = null;
-                bool verifyStarted = false;
-                object verifySync = new object();
-                Action<string> startVerifyAndPublish = delegate(string capturedUrl)
-                {
-                    lock (tunnelLock)
-                    {
-                        if (gen == tunnelGen && !safeHttpsReady)
-                            safeHttpsStatus = "Verifying DNS & edge server...";
-                    }
-                    NotifySafeHttpsChanged();
-
-                    Thread dnsThread = new Thread(new ThreadStart(delegate
-                    {
-                        bool ok = WaitForTunnelDnsReady(capturedUrl, delegate
+                        if (!anyAttemptSucceeded)
                         {
-                            bool exited = true;
-                            try { exited = (proc == null || proc.HasExited); } catch { }
-                            return exited || gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
-                        });
-                        bool changed = false;
-                        lock (tunnelLock)
-                        {
-                            bool alive = false;
-                            try { alive = (proc != null && !proc.HasExited); } catch { }
-                            if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && !safeHttpsReady)
-                            {
-                                if (ok && alive)
-                                {
-                                    safeHttpsUrl = capturedUrl;
-                                    safeHttpsReady = true;
-                                    safeHttpsOfflineFallback = false;
-                                    safeHttpsStatus = "Safe HTTPS Ready";
-                                    tunnelRetryCount = 0;
-                                    changed = true;
-                                }
-                                else if (!ok)
-                                {
-                                    safeHttpsUrl = null;
-                                    safeHttpsReady = false;
-                                    safeHttpsOfflineFallback = true;
-                                    KillTunnelProcessLocked();
-                                    safeHttpsStatus = "Local Wi-Fi Ready (Safe HTTPS timed out)";
-                                    changed = true;
-                                }
-                            }
+                            string lhrArgs = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=25 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -R 80:127.0.0.1:" + targetPort + " nokey@localhost.run";
+                            anyAttemptSucceeded = RunSingleTunnelProcess(gen, sshPath, lhrArgs, true, 10000, "Connecting Fast HTTPS (localhost.run)...");
+                            if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
                         }
-                        if (changed) NotifySafeHttpsChanged();
-                    }));
-                    dnsThread.IsBackground = true;
-                    dnsThread.Start();
-                };
-
-                while (true)
-                {
-                    string line = proc.StandardError.ReadLine();
-                    if (line == null) break;
-                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) break;
-                    string url = ExtractTryCloudflareUrl(line);
-                    if (!string.IsNullOrEmpty(url))
+                    }
+                    else
                     {
-                        pendingUrl = url;
-                        lock (verifySync) verifyStarted = false;
+                        // localhost.run SSH mode
+                        string lhrArgs = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=25 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -R 80:127.0.0.1:" + targetPort + " nokey@localhost.run";
+                        anyAttemptSucceeded = RunSingleTunnelProcess(gen, sshPath, lhrArgs, true, 10000, "Connecting Fast HTTPS (localhost.run)...");
+                        if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                    }
+                }
+
+                // Fall back to Cloudflare when selected (mode == 2) or when SSH is blocked/unavailable
+                if (!anyAttemptSucceeded)
+                {
+                    string dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        "MultiHeadphone");
+                    Directory.CreateDirectory(dir);
+                    string exePath = Path.Combine(dir, "cloudflared.exe");
+
+                    if (!File.Exists(exePath) || new FileInfo(exePath).Length < 5000000)
+                    {
                         lock (tunnelLock)
                         {
-                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
-                                safeHttpsStatus = "Safe HTTPS: connecting...";
+                            if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                            safeHttpsStatus = "Preparing Cloudflare HTTPS (one-time download)...";
                         }
                         NotifySafeHttpsChanged();
 
-                        string fallbackUrl = pendingUrl;
-                        Thread fallbackStart = new Thread(new ThreadStart(delegate
+                        string tmpPath = exePath + ".tmp";
+                        ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                        using (WebClient wc = new WebClient())
                         {
-                            for (int k = 0; k < 16; k++)
-                            {
-                                Thread.Sleep(250);
-                                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
-                            }
-                            bool doStart = false;
-                            lock (verifySync)
-                            {
-                                if (!verifyStarted)
-                                {
-                                    verifyStarted = true;
-                                    doStart = true;
-                                }
-                            }
-                            if (doStart) startVerifyAndPublish(fallbackUrl);
-                        }));
-                        fallbackStart.IsBackground = true;
-                        fallbackStart.Start();
-                    }
-                    if (!string.IsNullOrEmpty(pendingUrl) &&
-                        line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        bool doStartNow = false;
-                        lock (verifySync)
-                        {
-                            if (!verifyStarted)
-                            {
-                                verifyStarted = true;
-                                doStartNow = true;
-                            }
+                            wc.Headers.Add("User-Agent", "MultiHeadphone");
+                            wc.DownloadFile("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", tmpPath);
                         }
-                        if (doStartNow) startVerifyAndPublish(pendingUrl);
+                        if (File.Exists(exePath)) File.Delete(exePath);
+                        File.Move(tmpPath, exePath);
                     }
+
+                    string cfArgs = "tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:" + targetPort;
+                    anyAttemptSucceeded = RunSingleTunnelProcess(gen, exePath, cfArgs, false, 18000, "Connecting Cloudflare HTTPS tunnel...");
+                    if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
                 }
-                try { proc.WaitForExit(1000); } catch { }
+
                 bool notifyFallback = false;
                 bool scheduleReconnect = false;
                 lock (tunnelLock)
                 {
-                    if (cloudflaredProc == proc)
-                    {
-                        try { cloudflaredProc.Dispose(); } catch { }
-                        cloudflaredProc = null;
-                    }
                     if (gen == tunnelGen)
                     {
-                        bool hadActive = safeHttpsReady && !string.IsNullOrEmpty(safeHttpsUrl);
                         safeHttpsUrl = null;
                         safeHttpsReady = false;
                         if (serverRunning && SafeHttpsEnabled)
                         {
-                            if (hadActive || tunnelRetryCount < 3)
+                            if (anyAttemptSucceeded || tunnelRetryCount < 3)
                             {
-                                if (hadActive) tunnelRetryCount = 1;
-                                else tunnelRetryCount++;
+                                tunnelRetryCount = anyAttemptSucceeded ? 0 : (tunnelRetryCount + 1);
                                 safeHttpsOfflineFallback = false;
                                 safeHttpsStatus = "Reconnecting Safe HTTPS...";
                                 scheduleReconnect = true;
@@ -795,7 +730,8 @@ namespace MultiHeadphone
                     int expectedGen = gen;
                     Thread retryThread = new Thread(new ThreadStart(delegate
                     {
-                        for (int k = 0; k < 10; k++)
+                        int waitSteps = anyAttemptSucceeded ? 3 : 10;
+                        for (int k = 0; k < waitSteps; k++)
                         {
                             Thread.Sleep(300);
                             if (expectedGen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
@@ -820,6 +756,281 @@ namespace MultiHeadphone
                     }
                 }
                 NotifySafeHttpsChanged();
+            }
+        }
+
+        bool RunSingleTunnelProcess(int gen, string fileName, string args, bool fastSshMode, int noUrlTimeoutMs, string initialStatus)
+        {
+            lock (tunnelLock)
+            {
+                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return false;
+                safeHttpsStatus = initialStatus;
+            }
+            NotifySafeHttpsChanged();
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = fileName;
+            psi.Arguments = args;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardError = true;
+            psi.RedirectStandardOutput = true;
+
+            Process proc = null;
+            try { proc = Process.Start(psi); } catch { return false; }
+            if (proc == null) return false;
+
+            lock (tunnelLock)
+            {
+                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled)
+                {
+                    try { proc.Kill(); proc.Dispose(); } catch { }
+                    return false;
+                }
+                cloudflaredProc = proc;
+                AssignProcessToKillJobLocked(proc);
+            }
+
+            string pendingUrl = null;
+            bool verifyStarted = false;
+            bool becameReady = false;
+            DateTime readyAtUtc = DateTime.MinValue;
+            object sync = new object();
+
+            Action<string> startVerifyAndPublish = delegate(string capturedUrl)
+            {
+                lock (tunnelLock)
+                {
+                    if (gen == tunnelGen && !safeHttpsReady)
+                        safeHttpsStatus = fastSshMode ? "Verifying Fast HTTPS..." : "Verifying DNS & edge server...";
+                }
+                NotifySafeHttpsChanged();
+
+                Thread dnsThread = new Thread(new ThreadStart(delegate
+                {
+                    Func<bool> isCancelled = delegate
+                    {
+                        bool exited = true;
+                        try { exited = (proc == null || proc.HasExited); } catch { }
+                        return exited || gen != tunnelGen || !serverRunning || !SafeHttpsEnabled;
+                    };
+
+                    bool ok = fastSshMode
+                        ? WaitForSshTunnelReady(capturedUrl, isCancelled)
+                        : WaitForTunnelDnsReady(capturedUrl, isCancelled);
+
+                    bool changed = false;
+                    lock (tunnelLock)
+                    {
+                        bool alive = false;
+                        try { alive = (proc != null && !proc.HasExited); } catch { }
+                        if (gen == tunnelGen && serverRunning && SafeHttpsEnabled && !safeHttpsReady)
+                        {
+                            if (ok && alive)
+                            {
+                                safeHttpsUrl = capturedUrl;
+                                safeHttpsReady = true;
+                                safeHttpsOfflineFallback = false;
+                                safeHttpsStatus = "Safe HTTPS Ready";
+                                tunnelRetryCount = 0;
+                                becameReady = true;
+                                readyAtUtc = DateTime.UtcNow;
+                                changed = true;
+                            }
+                            else if (!ok)
+                            {
+                                safeHttpsUrl = null;
+                                safeHttpsReady = false;
+                                safeHttpsStatus = "Switching tunnel provider...";
+                                KillTunnelProcessLocked();
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (changed) NotifySafeHttpsChanged();
+                }));
+                dnsThread.IsBackground = true;
+                dnsThread.Start();
+            };
+
+            Action<string> onLine = delegate(string line)
+            {
+                if (string.IsNullOrEmpty(line)) return;
+                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+
+                string url = ExtractTunnelUrl(line);
+                if (!string.IsNullOrEmpty(url))
+                {
+                    bool triggerNow = false;
+                    lock (sync)
+                    {
+                        if (string.IsNullOrEmpty(pendingUrl))
+                        {
+                            pendingUrl = url;
+                            verifyStarted = fastSshMode;
+                            triggerNow = fastSshMode;
+                        }
+                    }
+                    if (triggerNow)
+                    {
+                        startVerifyAndPublish(url);
+                    }
+                    else
+                    {
+                        lock (tunnelLock)
+                        {
+                            if (gen == tunnelGen && string.IsNullOrEmpty(safeHttpsUrl))
+                                safeHttpsStatus = "Safe HTTPS: connecting...";
+                        }
+                        NotifySafeHttpsChanged();
+
+                        string fallbackUrl = url;
+                        Thread fallbackStart = new Thread(new ThreadStart(delegate
+                        {
+                            for (int k = 0; k < 16; k++)
+                            {
+                                Thread.Sleep(250);
+                                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled) return;
+                            }
+                            bool doStart = false;
+                            lock (sync)
+                            {
+                                if (!verifyStarted)
+                                {
+                                    verifyStarted = true;
+                                    doStart = true;
+                                }
+                            }
+                            if (doStart) startVerifyAndPublish(fallbackUrl);
+                        }));
+                        fallbackStart.IsBackground = true;
+                        fallbackStart.Start();
+                    }
+                }
+                else if (!fastSshMode &&
+                         line.IndexOf("Registered tunnel connection", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    string captured = null;
+                    bool doStartNow = false;
+                    lock (sync)
+                    {
+                        if (!string.IsNullOrEmpty(pendingUrl) && !verifyStarted)
+                        {
+                            captured = pendingUrl;
+                            verifyStarted = true;
+                            doStartNow = true;
+                        }
+                    }
+                    if (doStartNow) startVerifyAndPublish(captured);
+                }
+            };
+
+            proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev) { onLine(ev.Data); };
+            proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) { onLine(ev.Data); };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            int waitedMs = 0;
+            while (true)
+            {
+                try { if (proc.WaitForExit(200)) break; } catch { break; }
+                waitedMs += 200;
+                if (gen != tunnelGen || !serverRunning || !SafeHttpsEnabled)
+                {
+                    lock (tunnelLock) { KillTunnelProcessLocked(); }
+                    break;
+                }
+                bool hasUrl;
+                lock (sync) hasUrl = !string.IsNullOrEmpty(pendingUrl);
+                if (!hasUrl && noUrlTimeoutMs > 0 && waitedMs >= noUrlTimeoutMs)
+                {
+                    lock (tunnelLock) { KillTunnelProcessLocked(); }
+                    break;
+                }
+            }
+
+            try { proc.WaitForExit(1000); } catch { }
+            lock (tunnelLock)
+            {
+                if (cloudflaredProc == proc)
+                {
+                    try { cloudflaredProc.Dispose(); } catch { }
+                    cloudflaredProc = null;
+                }
+            }
+            if (becameReady && readyAtUtc != DateTime.MinValue && (DateTime.UtcNow - readyAtUtc).TotalSeconds >= 45.0)
+                return true;
+            return becameReady;
+        }
+
+        static bool WaitForSshTunnelReady(string httpsUrl, Func<bool> isCancelled)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(httpsUrl)) return false;
+                for (int attempt = 0; attempt < 32; attempt++)
+                {
+                    if (isCancelled != null && isCancelled()) return false;
+
+                    bool trustBlocked;
+                    if (ProbeTunnelHealth(httpsUrl, out trustBlocked) ||
+                        ProbeTunnelHttpReachable(httpsUrl, out trustBlocked))
+                    {
+                        return true;
+                    }
+                    if (trustBlocked)
+                    {
+                        for (int w = 0; w < 6; w++)
+                        {
+                            if (isCancelled != null && isCancelled()) return false;
+                            Thread.Sleep(250);
+                        }
+                        return true;
+                    }
+
+                    Thread.Sleep(250);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static bool ProbeTunnelHttpReachable(string httpsUrl, out bool trustBlocked)
+        {
+            trustBlocked = false;
+            if (string.IsNullOrEmpty(httpsUrl)) return false;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(httpsUrl.TrimEnd('/') + "/health");
+                req.Method = "GET";
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
+                req.KeepAlive = false;
+                req.AllowAutoRedirect = false;
+                req.UserAgent = "MultiHeadphone-Health/1.4";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    return code >= 200 && code < 400;
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Status == WebExceptionStatus.TrustFailure)
+                    trustBlocked = true;
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (errResp != null)
+                {
+                    int code = (int)errResp.StatusCode;
+                    try { errResp.Close(); } catch { }
+                    if (code >= 200 && code < 500 && code != 404) return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -969,7 +1180,7 @@ namespace MultiHeadphone
             return false;
         }
 
-        static string ExtractTryCloudflareUrl(string line)
+        public static string ExtractTunnelUrl(string line)
         {
             if (string.IsNullOrEmpty(line)) return null;
             int search = 0;
@@ -990,16 +1201,60 @@ namespace MultiHeadphone
                 }
                 search = end;
                 string url = line.Substring(idx, end - idx).TrimEnd('.');
-                if (!url.EndsWith(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (url.Length <= 8) continue;
                 string host = url.Substring(8);
+
                 if (string.Equals(host, "api.trycloudflare.com", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(host, "www.trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(host, "www.trycloudflare.com", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "pinggy.io", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "www.pinggy.io", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "dashboard.pinggy.io", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "docs.pinggy.io", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "localhost.run", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "www.localhost.run", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "admin.localhost.run", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(host, "twitter.com", StringComparison.OrdinalIgnoreCase))
                     continue;
-                string sub = host.Substring(0, host.Length - ".trycloudflare.com".Length);
-                if (sub.Length < 6 || sub.IndexOf('.') >= 0) continue;
-                return url;
+
+                if (host.EndsWith(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sub = host.Substring(0, host.Length - ".trycloudflare.com".Length);
+                    if (sub.Length < 6 || sub.IndexOf('.') >= 0) continue;
+                    return url;
+                }
+                if (host.EndsWith(".a.free.pinggy.link", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sub = host.Substring(0, host.Length - ".a.free.pinggy.link".Length);
+                    if (sub.Length < 3 || sub.IndexOf('.') >= 0) continue;
+                    return url;
+                }
+                if (host.EndsWith(".pinggy.link", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sub = host.Substring(0, host.Length - ".pinggy.link".Length);
+                    if (sub.Length < 3) continue;
+                    return url;
+                }
+                if (host.EndsWith(".lhr.life", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sub = host.Substring(0, host.Length - ".lhr.life".Length);
+                    if (sub.Length < 3 || sub.IndexOf('.') >= 0) continue;
+                    return url;
+                }
+                if (host.EndsWith(".localhost.run", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sub = host.Substring(0, host.Length - ".localhost.run".Length);
+                    if (sub.Length < 3 || string.Equals(sub, "admin", StringComparison.OrdinalIgnoreCase)) continue;
+                    return url;
+                }
             }
+            return null;
+        }
+
+        static string ExtractTryCloudflareUrl(string line)
+        {
+            string url = ExtractTunnelUrl(line);
+            if (!string.IsNullOrEmpty(url) && url.EndsWith(".trycloudflare.com", StringComparison.OrdinalIgnoreCase))
+                return url;
             return null;
         }
 
@@ -2946,7 +3201,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
 
     var baseStep=48000.0/(ctx ? ctx.sampleRate : 48000.0);
     var avail=wPos - rPos;
-    var preFill=Math.max(2400, Math.round(targetBufMs * 48.0 * 0.75));
+    var preFill=Math.max(2880, Math.round(targetBufMs * 48.0 * 0.8));
     if(!playing){
       if(avail < preFill){
         for(var z2=0;z2<len;z2++){ out0[z2]=0; out1[z2]=0; }
@@ -2967,9 +3222,10 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
     var curPlayServerMs=lastPktEndServerMs - ((lastPktEndWPos - rPos) * 1000.0 / 48000.0);
     var nowServerMs=performance.now() + clockOff - localOff;
     var errMs=curPlayServerMs - nowServerMs;
-    smoothErrMs=smoothErrMs * 0.96 + errMs * 0.04;
+    smoothErrMs=smoothErrMs * 0.97 + errMs * 0.03;
 
-    if(needSnap || Math.abs(errMs) > 180.0){
+    var snapThresh=Math.max(180.0, targetBufMs * 0.9);
+    if(needSnap || Math.abs(errMs) > snapThresh){
       var snapTarget=lastPktEndWPos - ((lastPktEndServerMs - nowServerMs) * 48.0);
       var minR=Math.max(0, wPos - RING_SIZE + 4096);
       var maxR=Math.max(minR, wPos - 2400);
@@ -2979,7 +3235,7 @@ select,input[type=text]{background:#101726;color:#ecf2ff;border:1px solid #33415
       needSnap=false; smoothErrMs=0; fadeIn=480;
     }
 
-    var rateAdj=(Math.abs(smoothErrMs) > 6.0) ? Math.max(-0.0025, Math.min(0.0025, -smoothErrMs * 0.00004)) : 0.0;
+    var rateAdj=(Math.abs(smoothErrMs) > 10.0) ? Math.max(-0.0025, Math.min(0.0025, -smoothErrMs * 0.00004)) : 0.0;
     var step=baseStep * (1.0 + rateAdj);
 
     for(var i=0;i<len;i++){

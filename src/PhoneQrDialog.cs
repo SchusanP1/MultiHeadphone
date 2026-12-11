@@ -23,6 +23,8 @@ namespace MultiHeadphone
         TextBox keywordBox;
         ActionButton newKeywordBtn;
         CheckBox safeHttpsChk;
+        Label tunnelLbl;
+        ComboBox tunnelCombo;
         Panel qrCard;
         PictureBox qrBox;
         Label qrOffLbl;
@@ -113,9 +115,9 @@ namespace MultiHeadphone
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            MinimumSize = new Size(470, 700);
+            MinimumSize = new Size(470, 730);
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(530, 790);
+            ClientSize = new Size(530, 815);
             DoubleBuffered = true;
 
             HandleCreated += delegate { Theme.ApplyTitleBar(Handle); };
@@ -241,6 +243,43 @@ namespace MultiHeadphone
                 noteLbl.Text = safeHttpsChk.Checked
                     ? ("Starting Safe HTTPS (ready in ~3s): " + (server.SafeHttpsStatus ?? "Connecting..."))
                     : "Using local Wi-Fi HTTP QR (keyword: http://" + server.RoomKeyword + ".local:" + server.Port + ")";
+            };
+
+            tunnelLbl = new Label();
+            tunnelLbl.Text = "Online Server:";
+            tunnelLbl.AutoSize = false;
+            tunnelLbl.TextAlign = ContentAlignment.MiddleLeft;
+            tunnelLbl.ForeColor = Theme.Muted;
+            tunnelLbl.BackColor = Theme.Bg;
+            tunnelLbl.Font = Theme.Font(8.5f, FontStyle.Bold);
+
+            tunnelCombo = new ComboBox();
+            tunnelCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            tunnelCombo.FlatStyle = FlatStyle.Flat;
+            tunnelCombo.BackColor = Theme.InputBg;
+            tunnelCombo.ForeColor = Theme.Text;
+            tunnelCombo.Font = Theme.Font(8.75f, FontStyle.Regular);
+            tunnelCombo.Items.AddRange(new object[]
+            {
+                "Fast Instant (~2s \u2022 Works Anywhere)",
+                "localhost.run (~3s \u2022 SSH Fallback)",
+                "Cloudflare (~45s \u2022 No Prompt)"
+            });
+            int tMode = server.TunnelProviderMode;
+            if (tMode < 0 || tMode >= tunnelCombo.Items.Count) tMode = 0;
+            suppressEvents = true;
+            tunnelCombo.SelectedIndex = tMode;
+            suppressEvents = false;
+            tunnelCombo.SelectedIndexChanged += delegate
+            {
+                if (suppressEvents) return;
+                server.SetTunnelProvider(tunnelCombo.SelectedIndex);
+                UpdateQr();
+                if (settingsChanged != null) settingsChanged();
+                noteLbl.ForeColor = Theme.Accent;
+                noteLbl.Text = server.SafeHttpsEnabled
+                    ? ("Switching Safe HTTPS server (" + (server.SafeHttpsStatus ?? "Connecting...") + ")")
+                    : "Server preference saved (enable Safe HTTPS above to go online).";
             };
 
             qrCard = new Panel();
@@ -613,6 +652,7 @@ namespace MultiHeadphone
             Controls.AddRange(new Control[]
             {
                 hdr, qrPowerBtn, adapterCombo, keyLbl, keywordBox, newKeywordBtn, safeHttpsChk,
+                tunnelLbl, tunnelCombo,
                 qrCard, qrReadyBadge, urlLbl, copyBtn,
                 countLbl, selectAllChk, clientsList, syncOneBtn, syncAllBtn,
                 eqLbl, eqCombo,
@@ -656,13 +696,16 @@ namespace MultiHeadphone
             newKeywordBtn.Bounds = new Rectangle(pad + 64 + kwW + 6, 65, 46, 22);
             safeHttpsChk.Bounds = new Rectangle(pad + innerW - safeW, 66, safeW, 22);
 
-            // Fixed vertical budget outside QR & clientsList = 446px
-            int availFlex = Math.Max(190, ClientSize.Height - 446);
+            tunnelLbl.Bounds = new Rectangle(pad, 94, 96, 22);
+            tunnelCombo.Bounds = new Rectangle(pad + 98, 93, innerW - 98, 24);
+
+            // Fixed vertical budget outside QR & clientsList = 476px
+            int availFlex = Math.Max(190, ClientSize.Height - 476);
             int qrSide = Math.Max(136, Math.Min(innerW - 24, (int)Math.Round(availFlex * 0.64)));
             if (availFlex - qrSide < 72) qrSide = Math.Max(136, availFlex - 72);
             int listH = Math.Max(72, availFlex - qrSide);
 
-            int y = 96;
+            int y = 126;
             qrCard.Bounds = new Rectangle((ClientSize.Width - qrSide) / 2, y, qrSide, qrSide);
             qrBox.Bounds = new Rectangle(6, 6, Math.Max(32, qrSide - 12), Math.Max(32, qrSide - 12));
             y += qrSide + 4;
@@ -810,7 +853,10 @@ namespace MultiHeadphone
                     if (!string.IsNullOrEmpty(server.SafeHttpsUrl))
                     {
                         noteLbl.ForeColor = Theme.Good;
-                        noteLbl.Text = "Safe HTTPS ready! Single QR works with zero warnings + phone mics.";
+                        bool isPinggy = server.SafeHttpsUrl.IndexOf("pinggy", StringComparison.OrdinalIgnoreCase) >= 0;
+                        noteLbl.Text = isPinggy
+                            ? "Fast HTTPS Ready! If phone shows a security banner, tap Continue once."
+                            : "Safe HTTPS ready! Single QR works from any Wi-Fi or mobile network + phone mics.";
                     }
                     else if (safeHttpsChk != null && safeHttpsChk.Checked && !string.IsNullOrEmpty(server.SafeHttpsStatus))
                     {

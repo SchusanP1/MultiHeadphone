@@ -313,6 +313,7 @@ namespace MultiHeadphone
         volatile float masterGain = 1.0f;
         public volatile int SoundPresetIndex = (int)SoundPreset.Normal;
         public volatile bool VolumeBoosterEnabled = false;
+        public volatile int JitterBufferMs = 95;
         bool timerBoosted;
         Thread sourceThread;
         Thread directControlThread;
@@ -1078,6 +1079,16 @@ namespace MultiHeadphone
             }
         }
 
+        static float SampleChirpInterpolated(float[] chirp, double pos)
+        {
+            if (chirp == null || chirp.Length == 0 || pos < 0.0 || pos >= chirp.Length) return 0f;
+            int i0 = (int)pos;
+            int i1 = i0 + 1;
+            if (i1 >= chirp.Length) return chirp[i0];
+            float frac = (float)(pos - i0);
+            return chirp[i0] + (chirp[i1] - chirp[i0]) * frac;
+        }
+
         static void PlayOneShotChirp(OutputSlotConfig slot, IAudioEndpointVolume epVol, bool hasStereo, float origL, float origR)
         {
             float[] chirp = slot.LiveChirp;
@@ -1180,10 +1191,9 @@ namespace MultiHeadphone
                         for (int i = 0; i < n; i++)
                         {
                             float v = 0f;
-                            int idx = (int)pos;
-                            if (idx < chirp.Length)
+                            if (pos < chirp.Length)
                             {
-                                v = chirp[idx] * 0.95f * sGain;
+                                v = SampleChirpInterpolated(chirp, pos) * 0.95f * sGain;
                                 if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
                                 pos += step;
                             }
@@ -1920,12 +1930,12 @@ namespace MultiHeadphone
                 if (hr != 0) return;
 
                 double rateRatio = (double)rb.SampleRate / outRate;
-                // Fixed tight deterministic base delay (65ms) shared identically by ALL outputs:
-                // prevents WASAPI buffer clamping on 40-50ms devices so all outputs lock to the exact same clock.
-                double baseDelayFrames = rb.SampleRate * 0.065;
+                int lastJitterMs = Math.Max(55, Math.Min(220, JitterBufferMs));
+                double baseDelayFrames = rb.SampleRate * (lastJitterMs / 1000.0);
                 bool locked = false;
                 double readPos = 0;
                 double avgDrift = 0;
+                int snapFade = 0;
                 bool micLocked = false;
                 double micReadPos = 0;
                 bool phoneMicLocked = false;
@@ -1987,6 +1997,8 @@ namespace MultiHeadphone
                             RefreshCapturePhoneMicFlag();
                         }
                     }
+                    int curJitterMs = Math.Max(55, Math.Min(220, JitterBufferMs));
+                    baseDelayFrames = rb.SampleRate * (curJitterMs / 1000.0);
                     if (stale || rb.WritePosition < baseDelayFrames + avail * rateRatio)
                     {
                         float[] silentChirp = slot.LiveChirpActive ? slot.LiveChirp : null;
@@ -2013,10 +2025,9 @@ namespace MultiHeadphone
                                         float cVal = 0f;
                                         if (slot.LiveChirpActive)
                                         {
-                                            int cIdx = (int)slot.LiveChirpPos;
-                                            if (cIdx < silentChirp.Length)
+                                            if (slot.LiveChirpPos < silentChirp.Length)
                                             {
-                                                cVal = silentChirp[cIdx] * 0.95f * sGain;
+                                                cVal = SampleChirpInterpolated(silentChirp, slot.LiveChirpPos) * 0.95f * sGain;
                                                 if (cVal > 1f) cVal = 1f; else if (cVal < -1f) cVal = -1f;
                                                 slot.LiveChirpPos += stepSilent;
                                             }
@@ -2142,27 +2153,32 @@ namespace MultiHeadphone
                     double maxSafeStart = rb.WritePosition - (avail * rateRatio) - 64.0;
                     if (targetStartPos > maxSafeStart) targetStartPos = maxSafeStart;
 
-                    if (!locked || curLatMs != lastLatencyMs)
+                    if (!locked || curLatMs != lastLatencyMs || curJitterMs != lastJitterMs)
                     {
                         readPos = targetStartPos;
                         avgDrift = 0;
                         lastLatencyMs = curLatMs;
+                        lastJitterMs = curJitterMs;
+                        snapFade = 240;
                         locked = true;
                     }
 
                     double drift = targetStartPos - readPos;
-                    double alpha = slot.IsBluetooth ? 0.04 : 0.10;
+                    double alpha = slot.IsBluetooth ? 0.025 : 0.06;
                     avgDrift = avgDrift * (1.0 - alpha) + drift * alpha;
                     double step = rateRatio;
 
-                    if (Math.Abs(drift) > rb.SampleRate * 0.100)
+                    double snapThresh = rb.SampleRate * ((curJitterMs + 65) / 1000.0);
+                    double deadband = Math.Max(24.0, rb.SampleRate * 0.0015);
+                    if (Math.Abs(drift) > snapThresh)
                     {
                         readPos = targetStartPos;
                         avgDrift = 0;
+                        snapFade = 240;
                     }
-                    else if (Math.Abs(avgDrift) > (slot.IsBluetooth ? 48.0 : 24.0))
+                    else if (Math.Abs(avgDrift) > deadband)
                     {
-                        double adj = Math.Max(-0.005, Math.Min(0.005, avgDrift / (rb.SampleRate * 0.6)));
+                        double adj = Math.Max(-0.0025, Math.Min(0.0025, avgDrift / (rb.SampleRate * 0.8)));
                         step = rateRatio * (1.0 + adj);
                     }
 
@@ -2368,6 +2384,13 @@ namespace MultiHeadphone
                             float sL, sR;
                             rb.SampleInterpolated(readPos, out sL, out sR);
                             readPos += step;
+                            if (snapFade > 0)
+                            {
+                                float sf = (float)(0.5 * (1.0 - Math.Cos(Math.PI * (240 - snapFade) / 240.0)));
+                                sL *= sf;
+                                sR *= sf;
+                                snapFade--;
+                            }
 
                             float oL, oR;
                             switch (mode)
@@ -2487,10 +2510,9 @@ namespace MultiHeadphone
 
                             if (liveChirp != null && slot.LiveChirpActive)
                             {
-                                int cIdx = (int)slot.LiveChirpPos;
-                                if (cIdx < liveChirp.Length)
+                                if (slot.LiveChirpPos < liveChirp.Length)
                                 {
-                                    float cVal = liveChirp[cIdx] * 0.95f * Math.Max(0.75f, gain);
+                                    float cVal = SampleChirpInterpolated(liveChirp, slot.LiveChirpPos) * 0.95f * Math.Max(0.75f, gain);
                                     oL += cVal;
                                     oR += cVal;
                                     slot.LiveChirpPos += liveChirpStep;
