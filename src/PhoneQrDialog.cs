@@ -482,7 +482,7 @@ namespace MultiHeadphone
             string sig = BuildAdapterSig(ips);
             if (!string.Equals(sig, lastAdapterSig, StringComparison.Ordinal))
             {
-                PopulateAdaptersFromList(ips, sig);
+                PopulateAdaptersFromList(ips, sig, false);
                 noteLbl.ForeColor = Theme.Good;
                 if (!string.IsNullOrEmpty(activeIp) && activeIp.StartsWith("192.168.137.", StringComparison.Ordinal))
                     noteLbl.Text = "Laptop Hotspot active - QR updated automatically!";
@@ -502,10 +502,10 @@ namespace MultiHeadphone
         void PopulateAdapters()
         {
             List<KeyValuePair<string, string>> ips = PhoneStreamServer.GetLocalIPv4Addresses();
-            PopulateAdaptersFromList(ips, BuildAdapterSig(ips));
+            PopulateAdaptersFromList(ips, BuildAdapterSig(ips), true);
         }
 
-        void PopulateAdaptersFromList(List<KeyValuePair<string, string>> ips, string sig)
+        void PopulateAdaptersFromList(List<KeyValuePair<string, string>> ips, string sig, bool isInitialLoad)
         {
             lastAdapterSig = sig;
             suppressEvents = true;
@@ -525,12 +525,14 @@ namespace MultiHeadphone
             }
             suppressEvents = false;
 
-            bool newlyActivatedHotspot = (hotspotIdx >= 0 && !hadHotspotIp);
+            bool newlyActivatedHotspot = (!isInitialLoad && hotspotIdx >= 0 && !hadHotspotIp);
             hadHotspotIp = (hotspotIdx >= 0);
 
             if (adapterCombo.Items.Count > 0)
             {
-                if (newlyActivatedHotspot)
+                if (isInitialLoad)
+                    adapterCombo.SelectedIndex = 0;
+                else if (newlyActivatedHotspot)
                     adapterCombo.SelectedIndex = hotspotIdx;
                 else if (keepIdx >= 0)
                     adapterCombo.SelectedIndex = keepIdx;

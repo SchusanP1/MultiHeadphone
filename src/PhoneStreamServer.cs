@@ -434,8 +434,9 @@ namespace MultiHeadphone
 
         public static List<KeyValuePair<string, string>> GetLocalIPv4Addresses()
         {
+            List<KeyValuePair<string, string>> wifiWithGw = new List<KeyValuePair<string, string>>();
+            List<KeyValuePair<string, string>> lanWithGw = new List<KeyValuePair<string, string>>();
             List<KeyValuePair<string, string>> hotspot = new List<KeyValuePair<string, string>>();
-            List<KeyValuePair<string, string>> wifi = new List<KeyValuePair<string, string>>();
             List<KeyValuePair<string, string>> others = new List<KeyValuePair<string, string>>();
             try
             {
@@ -460,6 +461,22 @@ namespace MultiHeadphone
                         continue;
 
                     IPInterfaceProperties props = ni.GetIPProperties();
+                    bool hasGateway = false;
+                    try
+                    {
+                        foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                        {
+                            if (gw != null && gw.Address != null &&
+                                gw.Address.AddressFamily == AddressFamily.InterNetwork &&
+                                !IPAddress.Any.Equals(gw.Address))
+                            {
+                                hasGateway = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+
                     foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
                     {
                         if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
@@ -477,9 +494,13 @@ namespace MultiHeadphone
                         {
                             hotspot.Add(new KeyValuePair<string, string>("Laptop Hotspot - " + ip, ip));
                         }
-                        else if (isWifi)
+                        else if (hasGateway && isWifi)
                         {
-                            wifi.Add(new KeyValuePair<string, string>(ni.Name + " - " + ip, ip));
+                            wifiWithGw.Add(new KeyValuePair<string, string>(ni.Name + " - " + ip, ip));
+                        }
+                        else if (hasGateway)
+                        {
+                            lanWithGw.Add(new KeyValuePair<string, string>(ni.Name + " - " + ip, ip));
                         }
                         else
                         {
@@ -490,9 +511,11 @@ namespace MultiHeadphone
             }
             catch { }
 
-            List<KeyValuePair<string, string>> all = new List<KeyValuePair<string, string>>(hotspot.Count + wifi.Count + others.Count);
+            List<KeyValuePair<string, string>> all = new List<KeyValuePair<string, string>>(
+                wifiWithGw.Count + lanWithGw.Count + hotspot.Count + others.Count);
+            all.AddRange(wifiWithGw);
+            all.AddRange(lanWithGw);
             all.AddRange(hotspot);
-            all.AddRange(wifi);
             all.AddRange(others);
             if (all.Count == 0)
                 all.Add(new KeyValuePair<string, string>("Localhost - 127.0.0.1", "127.0.0.1"));
@@ -515,6 +538,7 @@ namespace MultiHeadphone
                     string output = p.StandardOutput.ReadToEnd();
                     p.WaitForExit(3000);
                     if (p.ExitCode != 0 || string.IsNullOrEmpty(output)) return false;
+                    if (output.IndexOf("Block", StringComparison.OrdinalIgnoreCase) >= 0) return false;
                     bool hasAllow = output.IndexOf("Allow", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (!hasAllow) return false;
                     if (!string.IsNullOrEmpty(requiredToken) && output.IndexOf(requiredToken, StringComparison.Ordinal) < 0) return false;
@@ -530,7 +554,8 @@ namespace MultiHeadphone
         public static bool IsFirewallRuleAllowed(int port)
         {
             return CheckFirewallRulePresent("MultiHeadphone Wi-Fi Audio", port.ToString()) &&
-                   CheckFirewallRulePresent("MultiHeadphone App", null);
+                   (CheckFirewallRulePresent("MultiHeadphone App", null) ||
+                    CheckFirewallRulePresent("multiheadphone.exe", null));
         }
 
         public static bool TryAddFirewallRule(int port, out string error)
@@ -550,6 +575,7 @@ namespace MultiHeadphone
                 {
                     cmd.Append("netsh advfirewall firewall delete rule name=all program=\"").Append(exePath).Append("\" >nul 2>&1 & ");
                 }
+                cmd.Append("netsh advfirewall firewall delete rule name=\"multiheadphone.exe\" >nul 2>&1 & ");
                 cmd.Append("netsh advfirewall firewall delete rule name=\"MultiHeadphone Wi-Fi Audio\" >nul 2>&1 & ");
                 cmd.Append("netsh advfirewall firewall delete rule name=\"MultiHeadphone App\" >nul 2>&1 & ");
                 cmd.Append("netsh advfirewall firewall add rule name=\"MultiHeadphone Wi-Fi Audio\" dir=in action=allow protocol=TCP localport=").Append(port).Append(" profile=any remoteip=any edge=yes enable=yes");
